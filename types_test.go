@@ -57,3 +57,18 @@ func TestFromDatalogFact(t *testing.T) {
 	}
 	require.Equal(t, expectedFact, fact)
 }
+
+// A date of a builder prints in UTC, as the date of a block does, regardless
+// of the zone of the Go time.Time value.
+func TestDatePrintsUTC(t *testing.T) {
+	zone := time.FixedZone("UTC+2", 2*60*60)
+	date := Date(time.Date(2020, 1, 1, 2, 0, 0, 0, zone))
+	if got, want := date.String(), "2020-01-01T00:00:00Z"; got != want {
+		t.Fatalf("Date.String() = %q, want %q", got, want)
+	}
+
+	symbols := &datalog.SymbolTable{}
+	if got := (datalog.SymbolDebugger{SymbolTable: symbols}).Term(date.convert(symbols)); got != date.String() {
+		t.Fatalf("SymbolDebugger.Term(date) = %q, want %q", got, date.String())
+	}
+}

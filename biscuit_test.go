@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
@@ -422,18 +423,18 @@ func TestGenerateWorld(t *testing.T) {
 	b2, err := b.Append(rng, blockBuild.Build())
 	require.NoError(t, err)
 
-	allStrings := append(*StringTable, *(blockBuild.(*blockBuilder)).symbols...)
-	world, err = b2.generateWorld(&allStrings)
+	allStrings := b2.symbols.Clone()
+	world, err = b2.generateWorld(allStrings)
 	require.NoError(t, err)
 
 	expectedWorld = datalog.NewWorld()
-	expectedWorld.AddFact(authorityFact1.convert(&allStrings))
-	expectedWorld.AddFact(authorityFact2.convert(&allStrings))
-	expectedWorld.AddFact(blockFact.convert(&allStrings))
-	expectedWorld.AddRule(authorityRule1.convert(&allStrings))
-	expectedWorld.AddRule(authorityRule2.convert(&allStrings))
+	expectedWorld.AddFact(authorityFact1.convert(allStrings))
+	expectedWorld.AddFact(authorityFact2.convert(allStrings))
+	expectedWorld.AddFact(blockFact.convert(allStrings))
+	expectedWorld.AddRule(authorityRule1.convert(allStrings))
+	expectedWorld.AddRule(authorityRule2.convert(allStrings))
 	expectedWorld.AddRule(
-		blockRule.convert(&allStrings),
+		blockRule.convert(allStrings),
 	)
 	require.Equal(t, expectedWorld.Facts(), world.Facts())
 	require.Equal(t, expectedWorld.Rules(), world.Rules())
@@ -838,5 +839,113 @@ func TestUnmarshalProofFormat(t *testing.T) {
 				t.Fatalf("Unmarshal(%s): got %v, want %v", tc.name, err, tc.wantErrIs)
 			}
 		})
+	}
+}
+
+// The root key id identifies the verification key for the whole token; it
+// must survive attenuation and sealing.
+func TestRootKeyIDSurvivesAppendAndSeal(t *testing.T) {
+	_, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	b1, err := NewBuilder(privateRoot, WithRootKeyID(42)).Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	b2, err := b1.Append(rand.Reader, b1.CreateBlock().Build())
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if b2.RootKeyID() == nil || *b2.RootKeyID() != 42 {
+		t.Fatalf("Append RootKeyID = %v, want 42", b2.RootKeyID())
+	}
+
+	sealed, err := b2.Seal(rand.Reader)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if sealed.RootKeyID() == nil || *sealed.RootKeyID() != 42 {
+		t.Fatalf("Seal RootKeyID = %v, want 42", sealed.RootKeyID())
+	}
+
+	raw, err := sealed.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	deser, err := Unmarshal(raw)
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if deser.RootKeyID() == nil || *deser.RootKeyID() != 42 {
+		t.Fatalf("Unmarshal RootKeyID = %v, want 42", deser.RootKeyID())
+	}
+}
+
+// Build does not mutate a Builder or BlockBuilder, so calling Build multiple
+// times works and does not alter previously built tokens.
+func TestBuilderBuildDoesNotMutate(t *testing.T) {
+	_, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	fact := func(name string) Fact {
+		return Fact{Predicate{Name: "likes", IDs: []Term{String(name)}}}
+	}
+	roundTrip := func(tok *Biscuit) string {
+		t.Helper()
+		raw, err := tok.Serialize()
+		if err != nil {
+			t.Fatalf("Serialize: %v", err)
+		}
+		deser, err := Unmarshal(raw)
+		if err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		return deser.String()
+	}
+
+	builder := NewBuilder(privateRoot)
+	if err := builder.AddAuthorityFact(fact("alice")); err != nil {
+		t.Fatalf("AddAuthorityFact(alice): %v", err)
+	}
+	first, err := builder.Build()
+	if err != nil {
+		t.Fatalf("first Build: %v", err)
+	}
+	printed := first.String()
+
+	if err := builder.AddAuthorityFact(fact("bob")); err != nil {
+		t.Fatalf("AddAuthorityFact(bob): %v", err)
+	}
+	second, err := builder.Build()
+	if err != nil {
+		t.Fatalf("second Build: %v", err)
+	}
+	secondText := roundTrip(second)
+	if !strings.Contains(secondText, `likes("alice")`) || !strings.Contains(secondText, `likes("bob")`) {
+		t.Fatalf("second token missing expected facts:\n%s", secondText)
+	}
+	if first.String() != printed {
+		t.Fatalf("first token mutated after second Build:\ngot:\n%s\nwant:\n%s", first.String(), printed)
+	}
+
+	block := first.CreateBlock()
+	if err := block.AddFact(fact("carol")); err != nil {
+		t.Fatalf("block.AddFact(carol): %v", err)
+	}
+	appended1, err := first.Append(rand.Reader, block.Build())
+	if err != nil {
+		t.Fatalf("first Append: %v", err)
+	}
+	appended2, err := first.Append(rand.Reader, block.Build())
+	if err != nil {
+		t.Fatalf("second Append from same BlockBuilder: %v", err)
+	}
+	for i, tok := range []*Biscuit{appended1, appended2} {
+		if text := roundTrip(tok); !strings.Contains(text, `likes("carol")`) {
+			t.Fatalf("appended token %d missing fact:\n%s", i+1, text)
+		}
 	}
 }

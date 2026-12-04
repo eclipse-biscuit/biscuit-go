@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
+	"slices"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
@@ -129,14 +130,21 @@ func (b *builderOptions) Build() (*Biscuit, error) {
 	if v := b.rootKeyID; v != nil {
 		opts = append(opts, WithRootKeyID(*v))
 	}
+	// Build does not change the builder, and the token does not share its
+	// content: Build can be called again, also after an error or after
+	// more content is added.
+	symbols := b.symbols.Clone()
+	facts := slices.Clone(*b.facts)
+	rules := slices.Clone(b.rules)
+	checks := slices.Clone(b.checks)
 	return newBiscuit(
 		b.rootKey,
-		b.symbols,
+		symbols,
 		&Block{
-			symbols: b.symbols.SplitOff(b.symbolsStart),
-			facts:   b.facts,
-			rules:   b.rules,
-			checks:  b.checks,
+			symbols: symbols.SplitOff(b.symbolsStart),
+			facts:   &facts,
+			rules:   rules,
+			checks:  checks,
 			context: b.context,
 			version: MaxSchemaVersion,
 		},
@@ -256,7 +264,7 @@ var _ BlockBuilder = (*blockBuilder)(nil)
 func NewBlockBuilder(baseSymbols *datalog.SymbolTable) BlockBuilder {
 	return &blockBuilder{
 		symbolsStart: baseSymbols.Len(),
-		symbols:      baseSymbols,
+		symbols:      baseSymbols.Clone(),
 		facts:        new(datalog.FactSet),
 	}
 }
@@ -312,7 +320,9 @@ func (b *blockBuilder) SetContext(context string) {
 }
 
 func (b *blockBuilder) Build() *Block {
-	b.symbols = b.symbols.SplitOff(b.symbolsStart)
+	// Build does not change the builder: it can be called again, also
+	// after Append returned an error.
+	symbols := b.symbols.Clone().SplitOff(b.symbolsStart)
 
 	facts := make(datalog.FactSet, len(*b.facts))
 	copy(facts, *b.facts)
@@ -324,7 +334,7 @@ func (b *blockBuilder) Build() *Block {
 	copy(checks, b.checks)
 
 	return &Block{
-		symbols: b.symbols.Clone(),
+		symbols: symbols,
 		facts:   &facts,
 		rules:   rules,
 		checks:  checks,
