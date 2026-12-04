@@ -4,7 +4,10 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +56,43 @@ func getFactTestCases() []testCase {
 		{
 			Input:         `right("/a/file1.txt", [$0])`,
 			ExpectFailure: true,
+		},
+		{
+			Input:         `right("/a/file1.txt" "read")`,
+			ExpectFailure: true,
+		},
+		{
+			Input:         `right(1, 2 3, 4)`,
+			ExpectFailure: true,
+		},
+		{
+			Input:    `empty()`,
+			Expected: biscuit.Fact{Predicate: biscuit.Predicate{Name: "empty", IDs: []biscuit.Term{}}},
+		},
+		// Names starting with a method or literal keyword are still names.
+		{
+			Input:    `prefixed("a")`,
+			Expected: biscuit.Fact{Predicate: biscuit.Predicate{Name: "prefixed", IDs: []biscuit.Term{biscuit.String("a")}}},
+		},
+		{
+			Input:    `lengthy(1)`,
+			Expected: biscuit.Fact{Predicate: biscuit.Predicate{Name: "lengthy", IDs: []biscuit.Term{biscuit.Integer(1)}}},
+		},
+		{
+			Input:    `contains_x(1)`,
+			Expected: biscuit.Fact{Predicate: biscuit.Predicate{Name: "contains_x", IDs: []biscuit.Term{biscuit.Integer(1)}}},
+		},
+		{
+			Input:    `matcheslist(1)`,
+			Expected: biscuit.Fact{Predicate: biscuit.Predicate{Name: "matcheslist", IDs: []biscuit.Term{biscuit.Integer(1)}}},
+		},
+		{
+			Input:    `truename("x")`,
+			Expected: biscuit.Fact{Predicate: biscuit.Predicate{Name: "truename", IDs: []biscuit.Term{biscuit.String("x")}}},
+		},
+		{
+			Input:    `falsehood(true)`,
+			Expected: biscuit.Fact{Predicate: biscuit.Predicate{Name: "falsehood", IDs: []biscuit.Term{biscuit.Bool(true)}}},
 		},
 	}
 }
@@ -614,4 +654,154 @@ func TestIssue84(t *testing.T) {
 	rule, err := FromStringRule(`var($a) <- user($a), !($a == "abc")`)
 	_ = rule
 	require.NoError(t, err)
+}
+
+// The FromString helpers share one parser; parsing from many goroutines must be safe.
+func TestFromStringConcurrent(t *testing.T) {
+	want, err := FromStringFact(`right("/a/file1", "read")`)
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				got, err := FromStringFact(`right("/a/file1", "read")`)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				_, err = FromStringRule(`head($a) <- body($a), $a == "x"`)
+				require.NoError(t, err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestExpressionTermErrors(t *testing.T) {
+	p := New()
+
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"unbound param in check", func() error { _, err := p.Check(`check if resource($r), $r == {missing}`, nil); return err }},
+		{"unbound param in rule", func() error { _, err := p.Rule(`ok($r) <- resource($r), $r == {missing}`, nil); return err }},
+		{"unbound param in policy", func() error { _, err := p.Policy(`allow if resource($r), $r == {missing}`, nil); return err }},
+		{"variable in set inside expression", func() error { _, err := p.Check(`check if resource($r), [$r].contains("a")`, nil); return err }},
+		{"invalid date in expression", func() error { _, err := p.Check(`check if time($t), $t < 2025-99-99T00:00:00Z`, nil); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.fn(); err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestFactWithVariableInBlock(t *testing.T) {
+	p := New()
+	if _, err := p.Block(`right($file, "read");`, nil); !errors.Is(err, ErrVariableInFact) {
+		t.Fatalf("Block with variable in fact: got %v, want %v", err, ErrVariableInFact)
+	}
+	if _, err := p.Authorizer(`right($file, "read");`, nil); !errors.Is(err, ErrVariableInFact) {
+		t.Fatalf("Authorizer with variable in fact: got %v, want %v", err, ErrVariableInFact)
+	}
+}
+
+func TestParseInvalidUTF8(t *testing.T) {
+	p := New()
+	if _, err := p.Fact("right(\"a\xff\")", nil); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("Fact invalid UTF-8: got %v, want %v", err, ErrInvalidUTF8)
+	}
+	if _, err := p.Block("right(\"a\xff\");", nil); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("Block invalid UTF-8: got %v, want %v", err, ErrInvalidUTF8)
+	}
+	if _, err := p.Authorizer("allow if right(\"a\xff\");", nil); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("Authorizer invalid UTF-8: got %v, want %v", err, ErrInvalidUTF8)
+	}
+	if _, err := p.Block("right(\"é√😀\");", nil); err != nil {
+		t.Fatalf("valid UTF-8 rejected: %v", err)
+	}
+}
+
+func TestParseNestingLimit(t *testing.T) {
+	p := New()
+	const deep = 100000
+	for name, source := range map[string]string{
+		"parentheses": "check if " + strings.Repeat("(", deep),
+		"negations":   "check if " + strings.Repeat("!", deep) + "true",
+		"brackets":    "check if f(" + strings.Repeat("[", deep),
+		"braces":      "check if f(" + strings.Repeat("{", deep),
+		"mixed":       "check if " + strings.Repeat("!(", deep),
+	} {
+		t.Run("reject/"+name, func(t *testing.T) {
+			if _, err := p.Check(source, nil); !errors.Is(err, ErrNestingTooDeep) {
+				t.Fatalf("Check(%s): got %v, want %v", name, err, ErrNestingTooDeep)
+			}
+			if _, err := p.Block(source+";", nil); !errors.Is(err, ErrNestingTooDeep) {
+				t.Fatalf("Block(%s): got %v, want %v", name, err, ErrNestingTooDeep)
+			}
+			if _, err := p.Authorizer(source+";", nil); !errors.Is(err, ErrNestingTooDeep) {
+				t.Fatalf("Authorizer(%s): got %v, want %v", name, err, ErrNestingTooDeep)
+			}
+		})
+	}
+
+	for name, source := range map[string]string{
+		"parentheses":    "check if " + strings.Repeat("(", 200) + "true" + strings.Repeat(")", 200) + ";",
+		"string":         `f("` + strings.Repeat("(!", deep) + `");`,
+		"comment":        "// " + strings.Repeat("(!", deep) + "\nf(1);",
+		"statements":     strings.Repeat("check if !false;\n", 1000),
+		"flat negations": "check if !false" + strings.Repeat(", !false", 300) + ";",
+	} {
+		t.Run("accept/"+name, func(t *testing.T) {
+			if _, err := p.Block(source, nil); err != nil {
+				t.Fatalf("Block(%s): unexpected error: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestParserRejectsMalformedConstructs(t *testing.T) {
+	p := New()
+
+	t.Run("empty parentheses", func(t *testing.T) {
+		if _, err := p.Check(`check if ()`, nil); err == nil {
+			t.Fatal("Check accepted empty parentheses")
+		}
+		if _, err := p.Check(`check if 1 + ()`, nil); err == nil {
+			t.Fatal("Check accepted empty parentheses in expression")
+		}
+	})
+
+	t.Run("invalid sets", func(t *testing.T) {
+		for _, src := range []string{
+			`a([[1]])`,
+			`a([1, "x"])`,
+		} {
+			if _, err := p.Fact(src, nil); err == nil {
+				t.Fatalf("Fact(%q): expected error, got nil", src)
+			}
+		}
+		if _, err := p.Fact(`a([{s}])`, ParametersMap{"s": biscuit.Set{biscuit.Integer(1)}}); err == nil {
+			t.Fatal("Fact with nested set parameter: expected error, got nil")
+		}
+	})
+
+	t.Run("invalid method arities", func(t *testing.T) {
+		for _, src := range []string{
+			`check if "a".length(1)`,
+			`check if "a".contains()`,
+			`check if "a".starts_with()`,
+			`check if "a".ends_with()`,
+			`check if "a".matches()`,
+			`check if ["a"].union()`,
+			`check if ["a"].intersection()`,
+		} {
+			if _, err := p.Check(src, nil); err == nil {
+				t.Fatalf("Check(%q): expected error, got nil", src)
+			}
+		}
+	})
 }

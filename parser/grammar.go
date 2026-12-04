@@ -105,14 +105,28 @@ func (b *Block) ToBiscuit(parameters ParametersMap) (*biscuit.ParsedBlock, error
 			}
 			rules = append(rules, *r)
 		} else {
-			p, err := e.Predicate.ToBiscuit(parameters)
+			f, err := e.Predicate.toFact(parameters)
 			if err != nil {
 				return nil, err
 			}
-			facts = append(facts, biscuit.Fact{Predicate: *p})
+			facts = append(facts, f)
 		}
 	}
 	return &biscuit.ParsedBlock{Facts: facts, Rules: rules, Checks: checks}, nil
+}
+
+// toFact converts a predicate that stands alone. A fact cannot have a variable.
+func (p *Predicate) toFact(parameters ParametersMap) (biscuit.Fact, error) {
+	pred, err := p.ToBiscuit(parameters)
+	if err != nil {
+		return biscuit.Fact{}, err
+	}
+	for _, id := range pred.IDs {
+		if id.Type() == biscuit.TermTypeVariable {
+			return biscuit.Fact{}, ErrVariableInFact
+		}
+	}
+	return biscuit.Fact{Predicate: *pred}, nil
 }
 
 type Authorizer struct {
@@ -151,11 +165,11 @@ func (b *Authorizer) ToBiscuit(parameters ParametersMap) (*biscuit.ParsedAuthori
 				}
 				rules = append(rules, *r)
 			} else {
-				p, err := be.Predicate.ToBiscuit(parameters)
+				f, err := be.Predicate.toFact(parameters)
 				if err != nil {
 					return nil, err
 				}
-				facts = append(facts, biscuit.Fact{Predicate: *p})
+				facts = append(facts, f)
 			}
 		} else if e.Policy != nil {
 			p, err := e.Policy.ToBiscuit(parameters)
@@ -185,7 +199,7 @@ type RuleElement struct {
 
 type Predicate struct {
 	Name *string `@Ident`
-	IDs  []*Term `"(" (@@ ("," @@)*)* ")"`
+	IDs  []*Term `"(" (@@ ("," @@)*)? ")"`
 }
 
 type Check struct {
@@ -328,111 +342,222 @@ type OpExpr7 struct {
 
 type ExprTerm struct {
 	Term       *Term       `@@`
-	Expression *Expression `| "(" @@? ")"`
+	Expression *Expression `| "(" @@ ")"`
 }
 
 func (e *Expression) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Left.ToExpr(expr, parameters)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *Expression) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
 
 	for _, op := range e.Right {
-		op.ToExpr(expr, parameters)
+		if err := op.toExpr(expr, parameters); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (e *Expr1) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Left.ToExpr(expr, parameters)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *Expr1) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
 
 	for _, op := range e.Right {
-		op.ToExpr(expr, parameters)
+		if err := op.toExpr(expr, parameters); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (e *Expr2) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Left.ToExpr(expr, parameters)
-	if e.Right != nil {
+	_ = e.toExpr(expr, parameters)
+}
 
-		e.Right.ToExpr(expr, parameters)
+func (e *Expr2) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
 	}
+	if e.Right != nil {
+		return e.Right.toExpr(expr, parameters)
+	}
+	return nil
 }
 
 func (e *Expr3) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Left.ToExpr(expr, parameters)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *Expr3) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
 
 	for _, op := range e.Right {
-		op.ToExpr(expr, parameters)
+		if err := op.toExpr(expr, parameters); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (e *Expr4) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Left.ToExpr(expr, parameters)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *Expr4) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
 
 	for _, op := range e.Right {
-		op.ToExpr(expr, parameters)
+		if err := op.toExpr(expr, parameters); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (e *Expr5) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Expr6.ToExpr(expr, parameters)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *Expr5) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Expr6.toExpr(expr, parameters); err != nil {
+		return err
+	}
 	if e.Operator != nil {
 		*expr = append(*expr, biscuit.UnaryNegate)
 	}
+	return nil
 }
 
 func (e *Expr6) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Left.ToExpr(expr, parameters)
-	for _, op := range e.Right {
-		op.ToExpr(expr, parameters)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *Expr6) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
 	}
+	for _, op := range e.Right {
+		if err := op.toExpr(expr, parameters); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *ExprTerm) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
+	_ = e.toExpr(expr, parameters)
+}
 
+func (e *ExprTerm) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
 	switch {
 	case e.Term != nil:
-		//FIXME: error management
-		term, _ := e.Term.ToBiscuit(parameters)
+		term, err := e.Term.ToBiscuit(parameters)
+		if err != nil {
+			return err
+		}
 		*expr = append(*expr, biscuit.Value{Term: term})
 	case e.Expression != nil:
-		e.Expression.ToExpr(expr, parameters)
+		if err := e.Expression.toExpr(expr, parameters); err != nil {
+			return err
+		}
 		*expr = append(*expr, biscuit.UnaryParens)
 	}
-
+	return nil
 }
 
 func (e *OpExpr1) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Expr1.ToExpr(expr, parameters)
-	e.Operator.ToExpr(expr)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *OpExpr1) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Expr1.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	return e.Operator.toExpr(expr)
 }
 
 func (e *OpExpr2) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Expr2.ToExpr(expr, parameters)
-	e.Operator.ToExpr(expr)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *OpExpr2) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Expr2.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	return e.Operator.toExpr(expr)
 }
 
 func (e *OpExpr3) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Expr3.ToExpr(expr, parameters)
-	e.Operator.ToExpr(expr)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *OpExpr3) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Expr3.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	return e.Operator.toExpr(expr)
 }
 
 func (e *OpExpr4) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Expr4.ToExpr(expr, parameters)
-	e.Operator.ToExpr(expr)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *OpExpr4) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Expr4.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	return e.Operator.toExpr(expr)
 }
 
 func (e *OpExpr5) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	e.Expr5.ToExpr(expr, parameters)
-	e.Operator.ToExpr(expr)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *OpExpr5) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Expr5.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	return e.Operator.toExpr(expr)
 }
 
 func (e *OpExpr7) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
-	if e.Expression != nil {
-		e.Expression.ToExpr(expr, parameters)
+	_ = e.toExpr(expr, parameters)
+}
+
+func (e *OpExpr7) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if e.Operator == OpLength {
+		if e.Expression != nil {
+			return errors.New("parser: .length() takes no arguments")
+		}
+	} else {
+		if e.Expression == nil {
+			return errors.New("parser: method requires one expression argument")
+		}
+		if err := e.Expression.toExpr(expr, parameters); err != nil {
+			return err
+		}
 	}
-	e.Operator.ToExpr(expr)
+	return e.Operator.toExpr(expr)
 }
 
 func (op *Operator) ToExpr(expr *biscuit.Expression) {
+	_ = op.toExpr(expr)
+}
 
+func (op *Operator) toExpr(expr *biscuit.Expression) error {
 	var biscuit_op biscuit.Op
 	switch *op {
 	case OpAnd:
@@ -471,9 +596,12 @@ func (op *Operator) ToExpr(expr *biscuit.Expression) {
 		biscuit_op = biscuit.BinaryIntersection
 	case OpUnion:
 		biscuit_op = biscuit.BinaryUnion
+	default:
+		return fmt.Errorf("parser: unsupported operator %d", *op)
 	}
 
 	*expr = append(*expr, biscuit_op)
+	return nil
 }
 
 type Set struct {
@@ -550,8 +678,14 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 			if err != nil {
 				return nil, err
 			}
-			if setTerm.Type() == biscuit.TermTypeVariable {
+			switch setTerm.Type() {
+			case biscuit.TermTypeVariable:
 				return nil, ErrVariableInSet
+			case biscuit.TermTypeSet:
+				return nil, errors.New("parser: a set cannot contain another set")
+			}
+			if len(biscuitSet) > 0 && setTerm.Type() != biscuitSet[0].Type() {
+				return nil, fmt.Errorf("parser: set elements must have the same type (got %d, want %d)", setTerm.Type(), biscuitSet[0].Type())
 			}
 			biscuitSet = append(biscuitSet, setTerm)
 		}
@@ -588,7 +722,9 @@ func (r *Rule) ToBiscuit(parameters ParametersMap) (*biscuit.Rule, error) {
 		case p.Expression != nil:
 			{
 				var expr biscuit.Expression
-				(*p.Expression).ToExpr(&expr, parameters)
+				if err := (*p.Expression).toExpr(&expr, parameters); err != nil {
+					return nil, err
+				}
 
 				expressions = append(expressions, expr)
 			}
@@ -640,7 +776,9 @@ func (r *CheckQuery) ToBiscuit(parameters ParametersMap) (*biscuit.Rule, error) 
 		case p.Expression != nil:
 			{
 				var expr biscuit.Expression
-				(*p.Expression).ToExpr(&expr, parameters)
+				if err := (*p.Expression).toExpr(&expr, parameters); err != nil {
+					return nil, err
+				}
 
 				expressions = append(expressions, expr)
 			}
