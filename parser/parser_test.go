@@ -6,6 +6,7 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -705,5 +706,59 @@ func TestFactWithVariableInBlock(t *testing.T) {
 	}
 	if _, err := p.Authorizer(`right($file, "read");`, nil); !errors.Is(err, ErrVariableInFact) {
 		t.Fatalf("Authorizer with variable in fact: got %v, want %v", err, ErrVariableInFact)
+	}
+}
+
+func TestParseInvalidUTF8(t *testing.T) {
+	p := New()
+	if _, err := p.Fact("right(\"a\xff\")", nil); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("Fact invalid UTF-8: got %v, want %v", err, ErrInvalidUTF8)
+	}
+	if _, err := p.Block("right(\"a\xff\");", nil); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("Block invalid UTF-8: got %v, want %v", err, ErrInvalidUTF8)
+	}
+	if _, err := p.Authorizer("allow if right(\"a\xff\");", nil); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("Authorizer invalid UTF-8: got %v, want %v", err, ErrInvalidUTF8)
+	}
+	if _, err := p.Block("right(\"é√😀\");", nil); err != nil {
+		t.Fatalf("valid UTF-8 rejected: %v", err)
+	}
+}
+
+func TestParseNestingLimit(t *testing.T) {
+	p := New()
+	const deep = 100000
+	for name, source := range map[string]string{
+		"parentheses": "check if " + strings.Repeat("(", deep),
+		"negations":   "check if " + strings.Repeat("!", deep) + "true",
+		"brackets":    "check if f(" + strings.Repeat("[", deep),
+		"braces":      "check if f(" + strings.Repeat("{", deep),
+		"mixed":       "check if " + strings.Repeat("!(", deep),
+	} {
+		t.Run("reject/"+name, func(t *testing.T) {
+			if _, err := p.Check(source, nil); !errors.Is(err, ErrNestingTooDeep) {
+				t.Fatalf("Check(%s): got %v, want %v", name, err, ErrNestingTooDeep)
+			}
+			if _, err := p.Block(source+";", nil); !errors.Is(err, ErrNestingTooDeep) {
+				t.Fatalf("Block(%s): got %v, want %v", name, err, ErrNestingTooDeep)
+			}
+			if _, err := p.Authorizer(source+";", nil); !errors.Is(err, ErrNestingTooDeep) {
+				t.Fatalf("Authorizer(%s): got %v, want %v", name, err, ErrNestingTooDeep)
+			}
+		})
+	}
+
+	for name, source := range map[string]string{
+		"parentheses":     "check if " + strings.Repeat("(", 200) + "true" + strings.Repeat(")", 200) + ";",
+		"string":          `f("` + strings.Repeat("(!", deep) + `");`,
+		"comment":         "// " + strings.Repeat("(!", deep) + "\nf(1);",
+		"statements":      strings.Repeat("check if !false;\n", 1000),
+		"flat negations":  "check if !false" + strings.Repeat(", !false", 300) + ";",
+	} {
+		t.Run("accept/"+name, func(t *testing.T) {
+			if _, err := p.Block(source, nil); err != nil {
+				t.Fatalf("Block(%s): unexpected error: %v", name, err)
+			}
+		})
 	}
 }
