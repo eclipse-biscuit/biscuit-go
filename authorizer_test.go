@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/stretchr/testify/require"
@@ -25,16 +26,109 @@ func TestAuthorizerAppliesOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A limit of one fact is reached by the single authority fact, so Authorize
-	// only fails if the option reached the authorizer's world.
+	// The limits apply when the rules generate facts: with a limit of one
+	// fact, the fact that this rule adds is one too many, so Authorize only
+	// fails if the option reached the authorizer's world.
 	v, err := b.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxFacts(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	v.AddRule(Rule{
+		Head: Predicate{Name: "can", IDs: []Term{Variable("op")}},
+		Body: []Predicate{{Name: "right", IDs: []Term{Variable("op")}}},
+	})
 	v.AddPolicy(DefaultAllowPolicy)
 	if err := v.Authorize(); !errors.Is(err, datalog.ErrWorldRunLimitMaxFacts) {
 		t.Fatalf("Authorize() = %v, want %v", err, datalog.ErrWorldRunLimitMaxFacts)
 	}
+}
+
+func TestAuthorizerTimeLimitAppliesToChecksPoliciesAndQuery(t *testing.T) {
+	publicRoot, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	expensiveJoin := Rule{
+		Head: Predicate{Name: "q"},
+		Body: []Predicate{
+			{Name: "a", IDs: []Term{Variable("x0")}},
+			{Name: "a", IDs: []Term{Variable("x1")}},
+			{Name: "a", IDs: []Term{Variable("x2")}},
+			{Name: "a", IDs: []Term{Variable("x3")}},
+			{Name: "none", IDs: []Term{Variable("x4")}},
+		},
+	}
+
+	addFacts := func(a Authorizer) {
+		for i := range 200 {
+			a.AddFact(Fact{Predicate{Name: "a", IDs: []Term{Integer(i)}}})
+		}
+	}
+
+	t.Run("block check timeout", func(t *testing.T) {
+		builder := NewBuilder(privateRoot)
+		if err := builder.AddAuthorityCheck(Check{Queries: []Rule{expensiveJoin}}); err != nil {
+			t.Fatalf("AddAuthorityCheck: %v", err)
+		}
+		tok, err := builder.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		a, err := tok.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxDuration(10*time.Millisecond)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		addFacts(a)
+		a.AddPolicy(DefaultAllowPolicy)
+		start := time.Now()
+		if err := a.Authorize(); !errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+			t.Fatalf("Authorize() = %v, want %v", err, datalog.ErrWorldRunLimitTimeout)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("Authorize() took %v, expected prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("deny policy timeout does not fall through to allow", func(t *testing.T) {
+		tok, err := NewBuilder(privateRoot).Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		a, err := tok.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxDuration(10*time.Millisecond)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		addFacts(a)
+		a.AddPolicy(Policy{Kind: PolicyKindDeny, Queries: []Rule{expensiveJoin}})
+		a.AddPolicy(DefaultAllowPolicy)
+		start := time.Now()
+		if err := a.Authorize(); !errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+			t.Fatalf("Authorize() = %v, want %v", err, datalog.ErrWorldRunLimitTimeout)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("Authorize() took %v, expected prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("query timeout", func(t *testing.T) {
+		tok, err := NewBuilder(privateRoot).Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		a, err := tok.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxDuration(10*time.Millisecond)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		addFacts(a)
+		start := time.Now()
+		if _, err := a.Query(expensiveJoin); !errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+			t.Fatalf("Query() = %v, want %v", err, datalog.ErrWorldRunLimitTimeout)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("Query() took %v, expected prompt timeout", elapsed)
+		}
+	})
 }
 
 func TestVerifierDefaultPolicy(t *testing.T) {

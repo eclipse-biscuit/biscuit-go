@@ -996,3 +996,126 @@ func TestWorldRunTimeoutWithinRule(t *testing.T) {
 	require.ErrorIs(t, w.Run(syms), ErrWorldRunLimitTimeout)
 	require.Less(t, time.Since(start), time.Second)
 }
+
+// The limits on the iterations and on the facts apply to an iteration that
+// generated facts, and the iterations come first, as in biscuit-rust.
+func TestWorldRunLimitsAfterNewFacts(t *testing.T) {
+	syms := &SymbolTable{}
+	p, q := syms.Insert("p"), syms.Insert("q")
+	rule := Rule{Head: Predicate{q, []Term{Variable(0)}}, Body: []Predicate{{p, []Term{Variable(0)}}}}
+	newWorld := func(opts ...WorldOption) *World {
+		w := NewWorld(opts...)
+		w.AddFact(Fact{Predicate{p, []Term{Integer(1)}}})
+		w.AddFact(Fact{Predicate{p, []Term{Integer(2)}}})
+		return w
+	}
+
+	// Nothing to generate: the world is complete.
+	if err := newWorld(WithMaxFacts(1), WithMaxIterations(0)).Run(syms); err != nil {
+		t.Fatalf("Run() with no new facts = %v, want nil", err)
+	}
+
+	w := newWorld(WithMaxFacts(4))
+	w.AddRule(rule)
+	if err := w.Run(syms); !errors.Is(err, ErrWorldRunLimitMaxFacts) {
+		t.Fatalf("Run() = %v, want %v", err, ErrWorldRunLimitMaxFacts)
+	}
+
+	w = newWorld(WithMaxFacts(4), WithMaxIterations(1))
+	w.AddRule(rule)
+	if err := w.Run(syms); !errors.Is(err, ErrWorldRunLimitMaxIterations) {
+		t.Fatalf("Run() = %v, want %v", err, ErrWorldRunLimitMaxIterations)
+	}
+
+	w = newWorld(WithMaxFacts(5), WithMaxIterations(2))
+	w.AddRule(rule)
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("Run() = %v, want nil", err)
+	}
+}
+
+// The rules, checks, policies, and queries of an authorization share one time
+// limit, as in biscuit-rust: QueryRule and QueryRuleWithError have the time
+// that is left of the last Run.
+func TestWorldQueryRuleTimeLimit(t *testing.T) {
+	syms := &SymbolTable{}
+	// a($x), b($x), c($x) has no match: the join reads each combination of
+	// the facts.
+	const n = 20
+	join := Rule{Head: Predicate{syms.Insert("q"), nil}}
+	w := NewWorld()
+	for i, name := range []String{syms.Insert("a"), syms.Insert("b"), syms.Insert("c")} {
+		join.Body = append(join.Body, Predicate{name, []Term{Variable(0)}})
+		for j := range n {
+			w.AddFact(Fact{Predicate{name, []Term{Integer(i*n + j)}}})
+		}
+	}
+	start := time.Unix(0, 0)
+	polls := 0
+	expireAfter := func(limit int) {
+		polls = 0
+		w.clock = func() time.Time {
+			if polls++; polls > limit {
+				return start.Add(time.Hour)
+			}
+			return start
+		}
+	}
+
+	// A world that was not run has no time limit.
+	expireAfter(0)
+	facts, err := w.QueryRuleWithError(join, syms)
+	if err != nil {
+		t.Fatalf("QueryRuleWithError on unrun world = %v", err)
+	}
+	if len(*facts) != 0 {
+		t.Fatalf("QueryRuleWithError on unrun world len = %d, want 0", len(*facts))
+	}
+
+	// The time limit starts with Run. The join reads the clock as it does
+	// work.
+	w.clock = func() time.Time { return start }
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	expireAfter(2)
+	if _, err := w.QueryRuleWithError(join, syms); !errors.Is(err, ErrWorldRunLimitTimeout) {
+		t.Fatalf("QueryRuleWithError() = %v, want %v", err, ErrWorldRunLimitTimeout)
+	}
+	if polls != 3 {
+		t.Fatalf("clock polls = %d, want 3", polls)
+	}
+
+	// QueryRule also stops on timeout instead of hanging.
+	expireAfter(2)
+	if got := w.QueryRule(join, syms); len(*got) != 0 {
+		t.Fatalf("QueryRule() on timeout len = %d, want 0", len(*got))
+	}
+	if polls != 3 {
+		t.Fatalf("QueryRule() clock polls = %d, want 3", polls)
+	}
+
+	// A query that does little work does not read the clock.
+	expireAfter(0)
+	small := Rule{Head: join.Head, Body: []Predicate{{join.Body[0].Name, []Term{Integer(0)}}}}
+	facts, err = w.QueryRuleWithError(small, syms)
+	if err != nil {
+		t.Fatalf("small QueryRuleWithError() = %v", err)
+	}
+	if len(*facts) != 1 {
+		t.Fatalf("small QueryRuleWithError() len = %d, want 1", len(*facts))
+	}
+	if polls != 0 {
+		t.Fatalf("small query clock polls = %d, want 0", polls)
+	}
+
+	// With time left, the query reads all combinations.
+	w.clock = func() time.Time { return start }
+	facts, err = w.QueryRuleWithError(join, syms)
+	if err != nil {
+		t.Fatalf("QueryRuleWithError with time left = %v", err)
+	}
+	if len(*facts) != 0 {
+		t.Fatalf("QueryRuleWithError with time left len = %d, want 0", len(*facts))
+	}
+}

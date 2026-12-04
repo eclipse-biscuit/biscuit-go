@@ -388,6 +388,10 @@ type World struct {
 	runLimits runLimits
 	// clock is read by the run limits; nil means time.Now and tests inject a fake one
 	clock func() time.Time
+	// deadline is the end of the time limit of the last Run; QueryRule and
+	// QueryRuleWithError share it with Run.
+	deadline time.Time
+	timed    bool
 }
 
 func NewWorld(opts ...WorldOption) *World {
@@ -430,10 +434,17 @@ func (w *World) now() time.Time {
 	return w.clock()
 }
 
+// Run applies the rules until no new fact appears or a limit is reached.
+//
+// The limits on the iterations and on the facts apply to an iteration that
+// generated facts, as in biscuit-rust: a world that is already complete is
+// not an error, however many facts it has.
 func (w *World) Run(syms *SymbolTable) error {
 	deadline := w.now().Add(w.runLimits.maxDuration)
+	w.deadline = deadline
+	w.timed = true
 	budget := &runBudget{now: w.now, deadline: deadline, left: budgetCheckEvery}
-	for i := 0; i < w.runLimits.maxIterations; i++ {
+	for i := 1; ; i++ {
 		// Checked here as well so the limit applies to a world without rules.
 		if w.now().After(deadline) {
 			return ErrWorldRunLimitTimeout
@@ -459,17 +470,18 @@ func (w *World) Run(syms *SymbolTable) error {
 			w.facts.Insert(f)
 		}
 
-		newCount := len(*w.facts)
-		if newCount >= w.runLimits.maxFacts {
-			return ErrWorldRunLimitMaxFacts
-		}
-
 		// last iteration did not generate any new facts, so we can stop here
+		newCount := len(*w.facts)
 		if newCount == prevCount {
 			return nil
 		}
+		if i >= w.runLimits.maxIterations {
+			return ErrWorldRunLimitMaxIterations
+		}
+		if newCount >= w.runLimits.maxFacts {
+			return ErrWorldRunLimitMaxFacts
+		}
 	}
-	return ErrWorldRunLimitMaxIterations
 }
 
 func (w *World) Query(pred Predicate) *FactSet {
@@ -482,11 +494,43 @@ func (w *World) Query(pred Predicate) *FactSet {
 	return res
 }
 
+// QueryRule evaluates rule against the world's facts under the remaining
+// time limit of the last Run. Errors are discarded to preserve the v2 API;
+// use QueryRuleWithError when the caller needs to observe timeouts or
+// evaluation errors.
 func (w *World) QueryRule(rule Rule, syms *SymbolTable) *FactSet {
-	newFacts := &FactSet{}
-	// swallowing the error explicitly since propagating it would break the current API
-	_ = rule.Apply(w.facts, newFacts, syms)
+	newFacts, err := w.QueryRuleWithError(rule, syms)
+	if err != nil {
+		return &FactSet{}
+	}
 	return newFacts
+}
+
+// QueryRuleWithError evaluates rule against the world's facts under the
+// remaining time limit of the last Run.
+func (w *World) QueryRuleWithError(rule Rule, syms *SymbolTable) (*FactSet, error) {
+	newFacts := &FactSet{}
+	if err := rule.apply(w.facts, newFacts, syms, w.queryBudget()); err != nil {
+		return nil, err
+	}
+	return newFacts, nil
+}
+
+// queryBudget returns the time that a query of a check or a policy has: what
+// is left of the time limit of the last Run. The rules, the checks and the
+// policies of an authorization share one time limit, as in biscuit-rust.
+//
+// The clock is read as the join does work, and not when the query starts: a
+// query that does little work never reads it. The limit is there to stop a
+// join that is too long. An authorization with small queries must not fail
+// because the process did not run for a moment between two of them.
+//
+// Each query has a budget of its own, so that it does not change the world.
+func (w *World) queryBudget() *runBudget {
+	if !w.timed {
+		return nil
+	}
+	return &runBudget{now: w.now, deadline: w.deadline, left: budgetCheckEvery}
 }
 
 func (w *World) Clone() *World {
@@ -496,6 +540,8 @@ func (w *World) Clone() *World {
 		rules:     slices.Clone(w.rules),
 		runLimits: w.runLimits,
 		clock:     w.clock,
+		deadline:  w.deadline,
+		timed:     w.timed,
 	}
 }
 
