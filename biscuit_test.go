@@ -6,11 +6,18 @@ package biscuit
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha512"
+	"errors"
 	"fmt"
+	"math/big"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
+	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestBiscuit(t *testing.T) {
@@ -397,7 +404,8 @@ func TestGenerateWorld(t *testing.T) {
 	expectedWorld.AddFact(authorityFact2.convert(StringTable))
 	expectedWorld.AddRule(authorityRule1.convert(StringTable))
 	expectedWorld.AddRule(authorityRule2.convert(StringTable))
-	require.Equal(t, expectedWorld, world)
+	require.Equal(t, expectedWorld.Facts(), world.Facts())
+	require.Equal(t, expectedWorld.Rules(), world.Rules())
 
 	blockBuild := b.CreateBlock()
 	blockRule := Rule{
@@ -415,20 +423,21 @@ func TestGenerateWorld(t *testing.T) {
 	b2, err := b.Append(rng, blockBuild.Build())
 	require.NoError(t, err)
 
-	allStrings := append(*StringTable, *(blockBuild.(*blockBuilder)).symbols...)
-	world, err = b2.generateWorld(&allStrings)
+	allStrings := b2.symbols.Clone()
+	world, err = b2.generateWorld(allStrings)
 	require.NoError(t, err)
 
 	expectedWorld = datalog.NewWorld()
-	expectedWorld.AddFact(authorityFact1.convert(&allStrings))
-	expectedWorld.AddFact(authorityFact2.convert(&allStrings))
-	expectedWorld.AddFact(blockFact.convert(&allStrings))
-	expectedWorld.AddRule(authorityRule1.convert(&allStrings))
-	expectedWorld.AddRule(authorityRule2.convert(&allStrings))
+	expectedWorld.AddFact(authorityFact1.convert(allStrings))
+	expectedWorld.AddFact(authorityFact2.convert(allStrings))
+	expectedWorld.AddFact(blockFact.convert(allStrings))
+	expectedWorld.AddRule(authorityRule1.convert(allStrings))
+	expectedWorld.AddRule(authorityRule2.convert(allStrings))
 	expectedWorld.AddRule(
-		blockRule.convert(&allStrings),
+		blockRule.convert(allStrings),
 	)
-	require.Equal(t, expectedWorld, world)
+	require.Equal(t, expectedWorld.Facts(), world.Facts())
+	require.Equal(t, expectedWorld.Rules(), world.Rules())
 }
 
 func TestAppendErrors(t *testing.T) {
@@ -655,4 +664,288 @@ func TestInvalidRuleGeneration(t *testing.T) {
 	err = verifier.Authorize()
 	t.Log(verifier.PrintWorld())
 	require.Error(t, err)
+}
+
+func littleEndian(b []byte) *big.Int {
+	reversed := slices.Clone(b)
+	slices.Reverse(reversed)
+	return new(big.Int).SetBytes(reversed)
+}
+
+// The table of the points of small order, checked on the curve
+// -x^2 + y^2 = 1 + d x^2 y^2: eight times each point is the neutral element,
+// and the table covers all eight points for which that holds.
+func TestEd25519SmallOrderTable(t *testing.T) {
+	one := big.NewInt(1)
+	p := new(big.Int).Sub(new(big.Int).Lsh(one, 255), big.NewInt(19))
+	mul := func(a, b *big.Int) *big.Int { m := new(big.Int).Mul(a, b); return m.Mod(m, p) }
+	div := func(a, b *big.Int) *big.Int { return mul(a, new(big.Int).ModInverse(new(big.Int).Mod(b, p), p)) }
+	d := div(big.NewInt(-121665), big.NewInt(121666))
+
+	type point struct{ x, y *big.Int }
+	double := func(a point) point {
+		k := mul(d, mul(mul(a.x, a.x), mul(a.y, a.y)))
+		return point{
+			x: div(new(big.Int).Add(mul(a.x, a.y), mul(a.x, a.y)), new(big.Int).Add(one, k)),
+			y: div(new(big.Int).Add(mul(a.y, a.y), mul(a.x, a.x)), new(big.Int).Sub(one, k)),
+		}
+	}
+
+	points := map[string]bool{}
+	for _, encoded := range ed25519SmallOrderY {
+		y := littleEndian(encoded[:])
+		y.Mod(y, p)
+		yy := mul(y, y)
+		x := new(big.Int).ModSqrt(div(new(big.Int).Sub(yy, one), new(big.Int).Add(mul(d, yy), one)), p)
+		if x == nil {
+			t.Fatalf("%x is not on the curve", encoded)
+		}
+
+		eight := double(double(double(point{x, y})))
+		if eight.x.Sign() != 0 || eight.y.Cmp(one) != 0 {
+			t.Fatalf("8 * %x is not the neutral element", encoded)
+		}
+
+		points[x.String()+","+y.String()] = true
+		points[new(big.Int).Mod(new(big.Int).Neg(x), p).String()+","+y.String()] = true
+	}
+	if len(points) != 8 {
+		t.Fatalf("got %d small-order points, want 8", len(points))
+	}
+}
+
+// crypto/ed25519 accepts a public key of small order and a signature whose
+// point R has small order. biscuit-rust refuses both, and so must verifyEd25519.
+func TestEd25519StrictVerification(t *testing.T) {
+	for _, y := range ed25519SmallOrderY {
+		for _, sign := range []byte{0, 0x80} {
+			key := slices.Clone(y[:])
+			key[31] |= sign
+			for i := range 32 {
+				for _, r := range ed25519SmallOrderY {
+					signature := append(slices.Clone(r[:]), make([]byte, 32)...)
+					if verifyEd25519(key, []byte{byte(i)}, signature) {
+						t.Fatalf("verifyEd25519 accepted small-order key %x R %x", key, r)
+					}
+				}
+			}
+		}
+	}
+	neutral := ed25519SmallOrderY[1]
+	if !ed25519.Verify(neutral[:], []byte("payload"), append(slices.Clone(neutral[:]), make([]byte, 32)...)) {
+		t.Fatal("expected stdlib ed25519.Verify to accept neutral point")
+	}
+
+	// Valid key signing with neutral element as R.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	h := sha512.Sum512(priv.Seed())
+	h[0] &= 248
+	h[31] &= 127
+	h[31] |= 64
+	scalar := littleEndian(h[:32])
+	payload := []byte("payload")
+	digest := sha512.Sum512(append(append(slices.Clone(neutral[:]), pub...), payload...))
+	k := littleEndian(digest[:])
+	order, _ := new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+	s := new(big.Int).Mul(k, scalar)
+	s.Mod(s, order)
+	sBytes := s.FillBytes(make([]byte, 32))
+	slices.Reverse(sBytes)
+	signature := append(slices.Clone(neutral[:]), sBytes...)
+
+	if !ed25519.Verify(pub, payload, signature) {
+		t.Fatal("expected stdlib ed25519.Verify to accept small-order R")
+	}
+	if verifyEd25519(pub, payload, signature) {
+		t.Fatal("verifyEd25519 accepted signature with small-order R")
+	}
+	if !verifyEd25519(pub, payload, ed25519.Sign(priv, payload)) {
+		t.Fatal("verifyEd25519 rejected valid signature")
+	}
+
+	// Forged (A, a) signature under neutral public key.
+	aBytes := new(big.Int).Mod(scalar, order).FillBytes(make([]byte, 32))
+	slices.Reverse(aBytes)
+	forged := append(slices.Clone(pub), aBytes...)
+	if !ed25519.Verify(neutral[:], payload, forged) {
+		t.Fatal("expected stdlib ed25519.Verify to accept forged signature under neutral key")
+	}
+	if verifyEd25519(neutral[:], payload, forged) {
+		t.Fatal("verifyEd25519 accepted forged signature under neutral key")
+	}
+
+	// Wrong-sized keys and signatures are rejected without panicking.
+	for _, size := range []int{0, 3, 31, 32, 63, 65} {
+		if verifyEd25519(pub, payload, make([]byte, size)) {
+			t.Fatalf("verifyEd25519 accepted signature of size %d", size)
+		}
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if _, err := tok.Authorizer(ed25519.PublicKey{1, 2, 3}); !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("Authorizer(short key) = %v, want %v", err, ErrInvalidKeySize)
+	}
+}
+
+func TestUnmarshalProofFormat(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		proof     *pb.Proof
+		wantErrIs error
+	}{
+		{
+			name:  "empty proof",
+			proof: &pb.Proof{},
+		},
+		{
+			name:      "short next secret",
+			proof:     &pb.Proof{Content: &pb.Proof_NextSecret{NextSecret: []byte{1, 2, 3}}},
+			wantErrIs: ErrInvalidKeySize,
+		},
+		{
+			name:      "short final signature",
+			proof:     &pb.Proof{Content: &pb.Proof_FinalSignature{FinalSignature: make([]byte, 63)}},
+			wantErrIs: ErrInvalidSignatureSize,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			container := proto.Clone(tok.container).(*pb.Biscuit)
+			container.Proof = tc.proof
+			raw, err := proto.Marshal(container)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			_, err = Unmarshal(raw)
+			if err == nil {
+				t.Fatalf("Unmarshal(%s): expected error, got nil", tc.name)
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("Unmarshal(%s): got %v, want %v", tc.name, err, tc.wantErrIs)
+			}
+		})
+	}
+}
+
+// The root key id identifies the verification key for the whole token; it
+// must survive attenuation and sealing.
+func TestRootKeyIDSurvivesAppendAndSeal(t *testing.T) {
+	_, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	b1, err := NewBuilder(privateRoot, WithRootKeyID(42)).Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	b2, err := b1.Append(rand.Reader, b1.CreateBlock().Build())
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if b2.RootKeyID() == nil || *b2.RootKeyID() != 42 {
+		t.Fatalf("Append RootKeyID = %v, want 42", b2.RootKeyID())
+	}
+
+	sealed, err := b2.Seal(rand.Reader)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if sealed.RootKeyID() == nil || *sealed.RootKeyID() != 42 {
+		t.Fatalf("Seal RootKeyID = %v, want 42", sealed.RootKeyID())
+	}
+
+	raw, err := sealed.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	deser, err := Unmarshal(raw)
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if deser.RootKeyID() == nil || *deser.RootKeyID() != 42 {
+		t.Fatalf("Unmarshal RootKeyID = %v, want 42", deser.RootKeyID())
+	}
+}
+
+// Build does not mutate a Builder or BlockBuilder, so calling Build multiple
+// times works and does not alter previously built tokens.
+func TestBuilderBuildDoesNotMutate(t *testing.T) {
+	_, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	fact := func(name string) Fact {
+		return Fact{Predicate{Name: "likes", IDs: []Term{String(name)}}}
+	}
+	roundTrip := func(tok *Biscuit) string {
+		t.Helper()
+		raw, err := tok.Serialize()
+		if err != nil {
+			t.Fatalf("Serialize: %v", err)
+		}
+		deser, err := Unmarshal(raw)
+		if err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		return deser.String()
+	}
+
+	builder := NewBuilder(privateRoot)
+	if err := builder.AddAuthorityFact(fact("alice")); err != nil {
+		t.Fatalf("AddAuthorityFact(alice): %v", err)
+	}
+	first, err := builder.Build()
+	if err != nil {
+		t.Fatalf("first Build: %v", err)
+	}
+	printed := first.String()
+
+	if err := builder.AddAuthorityFact(fact("bob")); err != nil {
+		t.Fatalf("AddAuthorityFact(bob): %v", err)
+	}
+	second, err := builder.Build()
+	if err != nil {
+		t.Fatalf("second Build: %v", err)
+	}
+	secondText := roundTrip(second)
+	if !strings.Contains(secondText, `likes("alice")`) || !strings.Contains(secondText, `likes("bob")`) {
+		t.Fatalf("second token missing expected facts:\n%s", secondText)
+	}
+	if first.String() != printed {
+		t.Fatalf("first token mutated after second Build:\ngot:\n%s\nwant:\n%s", first.String(), printed)
+	}
+
+	block := first.CreateBlock()
+	if err := block.AddFact(fact("carol")); err != nil {
+		t.Fatalf("block.AddFact(carol): %v", err)
+	}
+	appended1, err := first.Append(rand.Reader, block.Build())
+	if err != nil {
+		t.Fatalf("first Append: %v", err)
+	}
+	appended2, err := first.Append(rand.Reader, block.Build())
+	if err != nil {
+		t.Fatalf("second Append from same BlockBuilder: %v", err)
+	}
+	for i, tok := range []*Biscuit{appended1, appended2} {
+		if text := roundTrip(tok); !strings.Contains(text, `likes("carol")`) {
+			t.Fatalf("appended token %d missing fact:\n%s", i+1, text)
+		}
+	}
 }

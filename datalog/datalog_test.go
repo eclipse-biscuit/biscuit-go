@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +25,31 @@ func hashVar(s string) Variable {
 		uint32(h[2])<<16 +
 		uint32(h[3])<<24
 	return Variable(id)
+}
+
+// Strings and variables inside a set go through the symbol table like any
+// other term, in facts and in expressions.
+func TestSymbolDebuggerSets(t *testing.T) {
+	syms := &SymbolTable{}
+	dbg := SymbolDebugger{syms}
+	allowed := syms.Insert("allowed")
+	a, b := syms.Insert("A"), syms.Insert("B")
+	op := Variable(syms.Insert("op"))
+
+	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{b, a}}}), `allowed(["A", "B"])`; got != want {
+		t.Fatalf("Predicate(set) = %q, want %q", got, want)
+	}
+	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{}}}), `allowed([])`; got != want {
+		t.Fatalf("Predicate(empty set) = %q, want %q", got, want)
+	}
+	expr := Expression{
+		Value{Set{a, b}},
+		Value{op},
+		BinaryOp{Contains{}},
+	}
+	if got, want := dbg.Expression(expr), `["A", "B"].contains($op)`; got != want {
+		t.Fatalf("Expression(set) = %q, want %q", got, want)
+	}
 }
 
 func TestFamily(t *testing.T) {
@@ -422,6 +449,29 @@ func TestSymbolTableInsertAndSym(t *testing.T) {
 	require.Equal(t, nil, s.Sym("e"))
 }
 
+// An index that no symbol has is printed as such, also when it does not fit
+// in an int.
+func TestSymbolTableStrOutOfRange(t *testing.T) {
+	s := &SymbolTable{"a"}
+	if got := s.Str(0); got != "read" {
+		t.Fatalf("Str(0) = %q, want %q", got, "read")
+	}
+	if got := s.Str(1024); got != "a" {
+		t.Fatalf("Str(1024) = %q, want %q", got, "a")
+	}
+	if got := s.Var(1024); got != "a" {
+		t.Fatalf("Var(1024) = %q, want %q", got, "a")
+	}
+	for _, index := range []String{String(len(DEFAULT_SYMBOLS)), 1023, 1025, math.MaxInt64, math.MaxInt64 + 1, math.MaxUint64} {
+		if got := s.Str(index); !strings.Contains(got, "invalid symbol") {
+			t.Fatalf("Str(%d) = %q, want invalid symbol", index, got)
+		}
+	}
+	if got := s.Var(math.MaxUint32); !strings.Contains(got, "invalid variable") {
+		t.Fatalf("Var(MaxUint32) = %q, want invalid variable", got)
+	}
+}
+
 func TestSymbolTableClone(t *testing.T) {
 	s := new(SymbolTable)
 
@@ -436,6 +486,51 @@ func TestSymbolTableClone(t *testing.T) {
 
 	require.Equal(t, &SymbolTable{"a", "b", "c"}, s)
 	require.Equal(t, &SymbolTable{"a", "b", "c", "d", "e"}, s2)
+
+	// Two clones of a table with spare capacity do not write to the same
+	// memory.
+	s3 := s.Clone()
+	s3.Insert("x")
+	s4 := s.Clone()
+	s4.Insert("y")
+	require.Equal(t, &SymbolTable{"a", "b", "c", "x"}, s3)
+	require.Equal(t, &SymbolTable{"a", "b", "c", "y"}, s4)
+}
+
+// Two clones of a world whose FactSet has spare capacity do not overwrite each
+// other's facts.
+func TestWorldCloneDoesNotAliasFacts(t *testing.T) {
+	syms := &SymbolTable{}
+	p := syms.Insert("p")
+	w := NewWorld()
+	// Append 3 facts so the underlying slice has spare capacity (len 3, cap 4).
+	for i := range 3 {
+		w.AddFact(Fact{Predicate{p, []Term{Integer(i)}}})
+	}
+
+	c1 := w.Clone()
+	c1.AddFact(Fact{Predicate{p, []Term{Integer(10)}}})
+	c2 := w.Clone()
+	c2.AddFact(Fact{Predicate{p, []Term{Integer(20)}}})
+
+	want1 := &FactSet{
+		{Predicate{p, []Term{Integer(0)}}},
+		{Predicate{p, []Term{Integer(1)}}},
+		{Predicate{p, []Term{Integer(2)}}},
+		{Predicate{p, []Term{Integer(10)}}},
+	}
+	want2 := &FactSet{
+		{Predicate{p, []Term{Integer(0)}}},
+		{Predicate{p, []Term{Integer(1)}}},
+		{Predicate{p, []Term{Integer(2)}}},
+		{Predicate{p, []Term{Integer(20)}}},
+	}
+	if !c1.Facts().Equal(want1) {
+		t.Fatalf("c1 facts = %v, want %v", c1.Facts(), want1)
+	}
+	if !c2.Facts().Equal(want2) {
+		t.Fatalf("c2 facts = %v, want %v", c2.Facts(), want2)
+	}
 }
 
 func TestSetEqual(t *testing.T) {
@@ -594,6 +689,73 @@ func TestWorldQueryBytesAndSetTerms(t *testing.T) {
 
 	res = w.Query(Predicate{key, []Term{Variable(0)}})
 	require.Len(t, *res, 2)
+}
+
+// A fact has no variables. One that has a variable matches no predicate in
+// either QueryRule or Query: it does not stand for every value.
+func TestFactWithVariableMatchesNothing(t *testing.T) {
+	w := NewWorld()
+	syms := &SymbolTable{}
+	approved := syms.Insert("approved")
+	file := syms.Insert("file1")
+
+	w.AddFact(Fact{Predicate{approved, []Term{Variable(1), Variable(2)}}})
+
+	for _, body := range []Predicate{
+		{approved, []Term{file, Integer(42)}},
+		{approved, []Term{Variable(3), Integer(42)}},
+		{approved, []Term{Variable(3), Variable(4)}},
+	} {
+		if got := w.Query(body); len(*got) != 0 {
+			t.Fatalf("Query(%v) = %v, want empty", body, *got)
+		}
+		rule := Rule{Head: Predicate{Name: syms.Insert("query")}, Body: []Predicate{body}}
+		if got := w.QueryRule(rule, syms); len(*got) != 0 {
+			t.Fatalf("QueryRule(%v) = %v, want empty", body, *got)
+		}
+	}
+
+	// A fact without variables still matches.
+	w.AddFact(Fact{Predicate{approved, []Term{file, Integer(42)}}})
+	body := Predicate{approved, []Term{Variable(3), Integer(42)}}
+	if got := w.Query(body); len(*got) != 1 {
+		t.Fatalf("Query(%v) len = %d, want 1", body, len(*got))
+	}
+	rule := Rule{Head: Predicate{Name: syms.Insert("query")}, Body: []Predicate{body}}
+	if got := w.QueryRule(rule, syms); len(*got) != 1 {
+		t.Fatalf("QueryRule(%v) len = %d, want 1", body, len(*got))
+	}
+}
+
+// A string that an expression makes gets a symbol for one binding only: the
+// table of the world does not grow during rule or query evaluation.
+func TestExpressionStringIsTemporary(t *testing.T) {
+	syms := &SymbolTable{}
+	x, y := syms.Insert("x"), syms.Insert("y")
+	value := syms.Insert("value")
+	// value($v), !("x" + "y" == $v)
+	rule := Rule{
+		Head: Predicate{syms.Insert("ok"), []Term{Variable(0)}},
+		Body: []Predicate{{value, []Term{Variable(0)}}},
+		Expressions: []Expression{
+			{Value{x}, Value{y}, BinaryOp{Add{}}, Value{Variable(0)}, BinaryOp{Equal{}}, UnaryOp{Negate{}}},
+		},
+	}
+	w := NewWorld(WithMaxDuration(time.Minute))
+	w.AddFact(Fact{Predicate{value, []Term{x}}})
+	w.AddFact(Fact{Predicate{value, []Term{y}}})
+	w.AddRule(rule)
+	before := slices.Clone(*syms)
+
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	if got := w.QueryRule(rule, syms); len(*got) != 2 {
+		t.Fatalf("QueryRule() len = %d, want 2", len(*got))
+	}
+	if !slices.Equal(before, *syms) {
+		t.Fatalf("symbol table mutated: got %v, want %v", *syms, before)
+	}
 }
 
 func TestWorldRunLimits(t *testing.T) {
@@ -833,4 +995,127 @@ func TestWorldRunTimeoutWithinRule(t *testing.T) {
 	start := time.Now()
 	require.ErrorIs(t, w.Run(syms), ErrWorldRunLimitTimeout)
 	require.Less(t, time.Since(start), time.Second)
+}
+
+// The limits on the iterations and on the facts apply to an iteration that
+// generated facts, and the iterations come first, as in biscuit-rust.
+func TestWorldRunLimitsAfterNewFacts(t *testing.T) {
+	syms := &SymbolTable{}
+	p, q := syms.Insert("p"), syms.Insert("q")
+	rule := Rule{Head: Predicate{q, []Term{Variable(0)}}, Body: []Predicate{{p, []Term{Variable(0)}}}}
+	newWorld := func(opts ...WorldOption) *World {
+		w := NewWorld(opts...)
+		w.AddFact(Fact{Predicate{p, []Term{Integer(1)}}})
+		w.AddFact(Fact{Predicate{p, []Term{Integer(2)}}})
+		return w
+	}
+
+	// Nothing to generate: the world is complete.
+	if err := newWorld(WithMaxFacts(1), WithMaxIterations(0)).Run(syms); err != nil {
+		t.Fatalf("Run() with no new facts = %v, want nil", err)
+	}
+
+	w := newWorld(WithMaxFacts(4))
+	w.AddRule(rule)
+	if err := w.Run(syms); !errors.Is(err, ErrWorldRunLimitMaxFacts) {
+		t.Fatalf("Run() = %v, want %v", err, ErrWorldRunLimitMaxFacts)
+	}
+
+	w = newWorld(WithMaxFacts(4), WithMaxIterations(1))
+	w.AddRule(rule)
+	if err := w.Run(syms); !errors.Is(err, ErrWorldRunLimitMaxIterations) {
+		t.Fatalf("Run() = %v, want %v", err, ErrWorldRunLimitMaxIterations)
+	}
+
+	w = newWorld(WithMaxFacts(5), WithMaxIterations(2))
+	w.AddRule(rule)
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("Run() = %v, want nil", err)
+	}
+}
+
+// The rules, checks, policies, and queries of an authorization share one time
+// limit, as in biscuit-rust: QueryRule and QueryRuleWithError have the time
+// that is left of the last Run.
+func TestWorldQueryRuleTimeLimit(t *testing.T) {
+	syms := &SymbolTable{}
+	// a($x), b($x), c($x) has no match: the join reads each combination of
+	// the facts.
+	const n = 20
+	join := Rule{Head: Predicate{syms.Insert("q"), nil}}
+	w := NewWorld()
+	for i, name := range []String{syms.Insert("a"), syms.Insert("b"), syms.Insert("c")} {
+		join.Body = append(join.Body, Predicate{name, []Term{Variable(0)}})
+		for j := range n {
+			w.AddFact(Fact{Predicate{name, []Term{Integer(i*n + j)}}})
+		}
+	}
+	start := time.Unix(0, 0)
+	polls := 0
+	expireAfter := func(limit int) {
+		polls = 0
+		w.clock = func() time.Time {
+			if polls++; polls > limit {
+				return start.Add(time.Hour)
+			}
+			return start
+		}
+	}
+
+	// A world that was not run has no time limit.
+	expireAfter(0)
+	facts, err := w.QueryRuleWithError(join, syms)
+	if err != nil {
+		t.Fatalf("QueryRuleWithError on unrun world = %v", err)
+	}
+	if len(*facts) != 0 {
+		t.Fatalf("QueryRuleWithError on unrun world len = %d, want 0", len(*facts))
+	}
+
+	// The time limit starts with Run. The join reads the clock as it does
+	// work.
+	w.clock = func() time.Time { return start }
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	expireAfter(2)
+	if _, err := w.QueryRuleWithError(join, syms); !errors.Is(err, ErrWorldRunLimitTimeout) {
+		t.Fatalf("QueryRuleWithError() = %v, want %v", err, ErrWorldRunLimitTimeout)
+	}
+	if polls != 3 {
+		t.Fatalf("clock polls = %d, want 3", polls)
+	}
+
+	// QueryRule also stops on timeout instead of hanging.
+	expireAfter(2)
+	if got := w.QueryRule(join, syms); len(*got) != 0 {
+		t.Fatalf("QueryRule() on timeout len = %d, want 0", len(*got))
+	}
+	if polls != 3 {
+		t.Fatalf("QueryRule() clock polls = %d, want 3", polls)
+	}
+
+	// A query that does little work does not read the clock.
+	expireAfter(0)
+	small := Rule{Head: join.Head, Body: []Predicate{{join.Body[0].Name, []Term{Integer(0)}}}}
+	facts, err = w.QueryRuleWithError(small, syms)
+	if err != nil {
+		t.Fatalf("small QueryRuleWithError() = %v", err)
+	}
+	if len(*facts) != 1 {
+		t.Fatalf("small QueryRuleWithError() len = %d, want 1", len(*facts))
+	}
+	if polls != 0 {
+		t.Fatalf("small query clock polls = %d, want 0", polls)
+	}
+
+	// With time left, the query reads all combinations.
+	w.clock = func() time.Time { return start }
+	facts, err = w.QueryRuleWithError(join, syms)
+	if err != nil {
+		t.Fatalf("QueryRuleWithError with time left = %v", err)
+	}
+	if len(*facts) != 0 {
+		t.Fatalf("QueryRuleWithError with time left len = %d, want 0", len(*facts))
+	}
 }

@@ -5,6 +5,7 @@ package datalog
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -92,36 +93,51 @@ func (t *SymbolTable) Index(s string) uint64 {
 }
 
 func (t *SymbolTable) Str(sym String) string {
-	if int(sym) < 1024 {
-		if int(sym) > len(DEFAULT_SYMBOLS)-1 {
-			return fmt.Sprintf("<invalid symbol %d>", sym)
-		} else {
-			return DEFAULT_SYMBOLS[int(sym)]
-		}
+	if s, ok := t.lookup(uint64(sym)); ok {
+		return s
 	}
-	if int(sym)-1024 > len(*t)-1 {
-		return fmt.Sprintf("<invalid symbol %d>", sym)
-	}
-	return (*t)[int(sym)-1024]
+	return fmt.Sprintf("<invalid symbol %d>", sym)
 }
 
 func (t *SymbolTable) Var(v Variable) string {
-	if int(v) < 1024 {
-		if int(v) > len(DEFAULT_SYMBOLS)-1 {
-			return fmt.Sprintf("<invalid variable %d>", v)
-		} else {
-			return DEFAULT_SYMBOLS[int(v)]
-		}
+	if s, ok := t.lookup(uint64(v)); ok {
+		return s
 	}
-	if int(v)-1024 > len(*t)-1 {
-		return fmt.Sprintf("<invalid variable %d>", v)
-	}
-	return (*t)[int(v)-1024]
+	return fmt.Sprintf("<invalid variable %d>", v)
 }
 
+// lookup returns the string of a symbol index: a default symbol below
+// OFFSET, a symbol of the table from OFFSET.
+func (t *SymbolTable) lookup(index uint64) (string, bool) {
+	if index < uint64(OFFSET) {
+		if index >= uint64(len(DEFAULT_SYMBOLS)) {
+			return "", false
+		}
+		return DEFAULT_SYMBOLS[index], true
+	}
+	i := index - uint64(OFFSET)
+	if i >= uint64(len(*t)) {
+		return "", false
+	}
+	return (*t)[i], true
+}
+
+// Clone returns a table that does not share memory with the receiver: a
+// symbol added to one is never visible in the other, or in another clone.
 func (t *SymbolTable) Clone() *SymbolTable {
-	newTable := *t
+	newTable := slices.Clone(*t)
 	return &newTable
+}
+
+// scratch returns a table that has the symbols of t and that the evaluation
+// of an expression can add to, without a change to t. The symbols are not
+// copied: the first symbol that is added makes the copy.
+func (t *SymbolTable) scratch() *SymbolTable {
+	if t == nil {
+		return nil
+	}
+	s := (*t)[:len(*t):len(*t)]
+	return &s
 }
 
 // SplitOff returns a newly allocated slice containing the elements in the range
@@ -173,18 +189,30 @@ type SymbolDebugger struct {
 	*SymbolTable
 }
 
+// Term prints a term, resolving strings and variables through the symbol
+// table, including inside sets.
+func (d SymbolDebugger) Term(t Term) string {
+	switch t := t.(type) {
+	case String:
+		return "\"" + d.Str(t) + "\""
+	case Variable:
+		return "$" + d.Var(t)
+	case Set:
+		elts := make([]string, len(t))
+		for i, e := range t {
+			elts[i] = d.Term(e)
+		}
+		sort.Strings(elts)
+		return fmt.Sprintf("[%s]", strings.Join(elts, ", "))
+	default:
+		return t.String()
+	}
+}
+
 func (d SymbolDebugger) Predicate(p Predicate) string {
 	strs := make([]string, len(p.Terms))
 	for i, id := range p.Terms {
-		var s string
-		if sym, ok := id.(String); ok {
-			s = "\"" + d.Str(sym) + "\""
-		} else if variable, ok := id.(Variable); ok {
-			s = "$" + d.Var(variable)
-		} else {
-			s = fmt.Sprintf("%v", id)
-		}
-		strs[i] = s
+		strs[i] = d.Term(id)
 	}
 	return fmt.Sprintf("%s(%s)", d.Str(p.Name), strings.Join(strs, ", "))
 }
