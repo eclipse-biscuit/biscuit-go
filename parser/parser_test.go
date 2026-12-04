@@ -749,11 +749,11 @@ func TestParseNestingLimit(t *testing.T) {
 	}
 
 	for name, source := range map[string]string{
-		"parentheses":     "check if " + strings.Repeat("(", 200) + "true" + strings.Repeat(")", 200) + ";",
-		"string":          `f("` + strings.Repeat("(!", deep) + `");`,
-		"comment":         "// " + strings.Repeat("(!", deep) + "\nf(1);",
-		"statements":      strings.Repeat("check if !false;\n", 1000),
-		"flat negations":  "check if !false" + strings.Repeat(", !false", 300) + ";",
+		"parentheses":    "check if " + strings.Repeat("(", 200) + "true" + strings.Repeat(")", 200) + ";",
+		"string":         `f("` + strings.Repeat("(!", deep) + `");`,
+		"comment":        "// " + strings.Repeat("(!", deep) + "\nf(1);",
+		"statements":     strings.Repeat("check if !false;\n", 1000),
+		"flat negations": "check if !false" + strings.Repeat(", !false", 300) + ";",
 	} {
 		t.Run("accept/"+name, func(t *testing.T) {
 			if _, err := p.Block(source, nil); err != nil {
@@ -761,4 +761,47 @@ func TestParseNestingLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParserRejectsMalformedConstructs(t *testing.T) {
+	p := New()
+
+	t.Run("empty parentheses", func(t *testing.T) {
+		if _, err := p.Check(`check if ()`, nil); err == nil {
+			t.Fatal("Check accepted empty parentheses")
+		}
+		if _, err := p.Check(`check if 1 + ()`, nil); err == nil {
+			t.Fatal("Check accepted empty parentheses in expression")
+		}
+	})
+
+	t.Run("invalid sets", func(t *testing.T) {
+		for _, src := range []string{
+			`a([[1]])`,
+			`a([1, "x"])`,
+		} {
+			if _, err := p.Fact(src, nil); err == nil {
+				t.Fatalf("Fact(%q): expected error, got nil", src)
+			}
+		}
+		if _, err := p.Fact(`a([{s}])`, ParametersMap{"s": biscuit.Set{biscuit.Integer(1)}}); err == nil {
+			t.Fatal("Fact with nested set parameter: expected error, got nil")
+		}
+	})
+
+	t.Run("invalid method arities", func(t *testing.T) {
+		for _, src := range []string{
+			`check if "a".length(1)`,
+			`check if "a".contains()`,
+			`check if "a".starts_with()`,
+			`check if "a".ends_with()`,
+			`check if "a".matches()`,
+			`check if ["a"].union()`,
+			`check if ["a"].intersection()`,
+		} {
+			if _, err := p.Check(src, nil); err == nil {
+				t.Fatalf("Check(%q): expected error, got nil", src)
+			}
+		}
+	})
 }

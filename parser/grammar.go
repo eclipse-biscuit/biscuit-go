@@ -342,7 +342,7 @@ type OpExpr7 struct {
 
 type ExprTerm struct {
 	Term       *Term       `@@`
-	Expression *Expression `| "(" @@? ")"`
+	Expression *Expression `| "(" @@ ")"`
 }
 
 func (e *Expression) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
@@ -538,7 +538,14 @@ func (e *OpExpr7) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr7) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if e.Expression != nil {
+	if e.Operator == OpLength {
+		if e.Expression != nil {
+			return errors.New("parser: .length() takes no arguments")
+		}
+	} else {
+		if e.Expression == nil {
+			return errors.New("parser: method requires one expression argument")
+		}
 		if err := e.Expression.toExpr(expr, parameters); err != nil {
 			return err
 		}
@@ -671,8 +678,14 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 			if err != nil {
 				return nil, err
 			}
-			if setTerm.Type() == biscuit.TermTypeVariable {
+			switch setTerm.Type() {
+			case biscuit.TermTypeVariable:
 				return nil, ErrVariableInSet
+			case biscuit.TermTypeSet:
+				return nil, errors.New("parser: a set cannot contain another set")
+			}
+			if len(biscuitSet) > 0 && setTerm.Type() != biscuitSet[0].Type() {
+				return nil, fmt.Errorf("parser: set elements must have the same type (got %d, want %d)", setTerm.Type(), biscuitSet[0].Type())
 			}
 			biscuitSet = append(biscuitSet, setTerm)
 		}
