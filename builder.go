@@ -41,9 +41,10 @@ type Builder interface {
 }
 
 type builderOptions struct {
-	rng       io.Reader
-	rootKey   crypto.Signer
-	rootKeyID *uint32
+	rng        io.Reader
+	rootKey    crypto.Signer
+	rootKeyErr error
+	rootKeyID  *uint32
 
 	symbolsStart int
 	symbols      *datalog.SymbolTable
@@ -80,18 +81,16 @@ func NewBuilder(root ed25519.PrivateKey, opts ...builderOption) Builder {
 
 // NewBuilderWithSigner creates a Builder signing the authority block with the
 // given root key: an ed25519.PrivateKey or an *ecdsa.PrivateKey on the P-256
-// curve. Any other key makes Build return ErrUnsupportedAlgorithm.
+// curve. An unsupported or invalid key makes Build return the key error.
 func NewBuilderWithSigner(root stdcrypto.Signer, opts ...builderOption) Builder {
 	signer, err := crypto.NewSigner(root)
-	if err != nil {
-		signer = nil
-	}
-	return newBuilder(signer, opts...)
+	return newBuilder(signer, err, opts...)
 }
 
-func newBuilder(root crypto.Signer, opts ...builderOption) Builder {
+func newBuilder(root crypto.Signer, rootErr error, opts ...builderOption) Builder {
 	b := &builderOptions{
 		rootKey:      root,
+		rootKeyErr:   rootErr,
 		symbols:      defaultSymbolTable.Clone(),
 		symbolsStart: defaultSymbolTable.Len(),
 		facts:        new(datalog.FactSet),
@@ -156,6 +155,9 @@ func (b *builderOptions) SetContext(context string) {
 }
 
 func (b *builderOptions) Build() (*Biscuit, error) {
+	if b.rootKeyErr != nil {
+		return nil, b.rootKeyErr
+	}
 	if b.rootKey == nil {
 		return nil, ErrUnsupportedAlgorithm
 	}

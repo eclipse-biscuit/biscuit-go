@@ -7,6 +7,7 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -55,6 +56,9 @@ func NewSigner(key crypto.Signer) (Signer, error) {
 		if k == nil || k.Curve != elliptic.P256() {
 			return nil, ErrUnsupportedAlgorithm
 		}
+		if err := validateP256PrivateKey(k); err != nil {
+			return nil, err
+		}
 		return secp256r1Signer{k}, nil
 	default:
 		return nil, fmt.Errorf("%w: %T", ErrUnsupportedAlgorithm, key)
@@ -77,10 +81,41 @@ func NewVerifier(key crypto.PublicKey) (Verifier, error) {
 		if k == nil || k.Curve != elliptic.P256() {
 			return nil, ErrUnsupportedAlgorithm
 		}
+		if err := validateP256PublicKey(k); err != nil {
+			return nil, err
+		}
 		return secp256r1Verifier{k}, nil
 	default:
 		return nil, fmt.Errorf("%w: %T", ErrUnsupportedAlgorithm, key)
 	}
+}
+
+func validateP256PrivateKey(k *ecdsa.PrivateKey) error {
+	if k.D == nil || k.X == nil || k.Y == nil {
+		return ErrInvalidKeySize
+	}
+	priv, err := k.ECDH()
+	if err != nil {
+		return ErrInvalidKeySize
+	}
+	pub, err := k.PublicKey.ECDH()
+	if err != nil {
+		return ErrInvalidKeySize
+	}
+	if !bytes.Equal(priv.PublicKey().Bytes(), pub.Bytes()) {
+		return ErrInvalidKeySize
+	}
+	return nil
+}
+
+func validateP256PublicKey(k *ecdsa.PublicKey) error {
+	if k.X == nil || k.Y == nil {
+		return ErrInvalidKeySize
+	}
+	if _, err := k.ECDH(); err != nil {
+		return ErrInvalidKeySize
+	}
+	return nil
 }
 
 // ParseVerifier decodes a public key as stored in pb.PublicKey.

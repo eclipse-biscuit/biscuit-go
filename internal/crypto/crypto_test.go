@@ -10,6 +10,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha512"
+	"errors"
 	"math/big"
 	"slices"
 	"testing"
@@ -198,4 +199,62 @@ func TestEd25519StrictVerification(t *testing.T) {
 			require.ErrorIs(t, verifier.Verify(payload, make([]byte, size)), ErrInvalidSignature, "size %d", size)
 		})
 	}
+}
+
+func TestECDSAKeyValidation(t *testing.T) {
+	valid1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key 1: %v", err)
+	}
+	valid2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key 2: %v", err)
+	}
+
+	t.Run("invalid public keys", func(t *testing.T) {
+		cases := []struct {
+			name string
+			key  *ecdsa.PublicKey
+			want error
+		}{
+			{"nil key", nil, ErrUnsupportedAlgorithm},
+			{"wrong curve", &ecdsa.PublicKey{Curve: elliptic.P384(), X: big.NewInt(1), Y: big.NewInt(1)}, ErrUnsupportedAlgorithm},
+			{"nil coordinates", &ecdsa.PublicKey{Curve: elliptic.P256()}, ErrInvalidKeySize},
+			{"off curve", &ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(1), Y: big.NewInt(1)}, ErrInvalidKeySize},
+			{"zero point", &ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(0), Y: big.NewInt(0)}, ErrInvalidKeySize},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := NewVerifier(tc.key)
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("NewVerifier(%s): got %v, want %v", tc.name, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid private keys", func(t *testing.T) {
+		cases := []struct {
+			name string
+			key  *ecdsa.PrivateKey
+			want error
+		}{
+			{"nil key", nil, ErrUnsupportedAlgorithm},
+			{"wrong curve", &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P384()}, D: big.NewInt(1)}, ErrUnsupportedAlgorithm},
+			{"zero key", &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}}, ErrInvalidKeySize},
+			{"nil D", &ecdsa.PrivateKey{PublicKey: valid1.PublicKey}, ErrInvalidKeySize},
+			{"zero D", &ecdsa.PrivateKey{PublicKey: valid1.PublicKey, D: big.NewInt(0)}, ErrInvalidKeySize},
+			{"D equal to N", &ecdsa.PrivateKey{PublicKey: valid1.PublicKey, D: new(big.Int).Set(elliptic.P256().Params().N)}, ErrInvalidKeySize},
+			{"off curve public", &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(1), Y: big.NewInt(1)}, D: valid1.D}, ErrInvalidKeySize},
+			{"mismatched public", &ecdsa.PrivateKey{PublicKey: valid2.PublicKey, D: valid1.D}, ErrInvalidKeySize},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := NewSigner(tc.key)
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("NewSigner(%s): got %v, want %v", tc.name, err, tc.want)
+				}
+			})
+		}
+	})
 }

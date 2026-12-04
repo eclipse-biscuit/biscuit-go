@@ -4,10 +4,12 @@
 package biscuit
 
 import (
+	stdcrypto "crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"errors"
 	"testing"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/internal/crypto"
@@ -142,6 +144,34 @@ func TestBiscuitSignatureVersionEd25519(t *testing.T) {
 func TestBuilderUnsupportedRootKey(t *testing.T) {
 	_, err := NewBuilderWithSigner(nil).Build()
 	require.ErrorIs(t, err, ErrUnsupportedAlgorithm)
+
+	_, err = NewBuilderWithSigner(&ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}}).Build()
+	if !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("malformed P-256 root key: got %v, want %v", err, ErrInvalidKeySize)
+	}
+
+	if _, err := PublicKeyFrom(&ecdsa.PublicKey{Curve: elliptic.P256()}); !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("malformed P-256 public key: got %v, want %v", err, ErrInvalidKeySize)
+	}
+}
+
+func TestAuthorizerFromTypedNilECDSAKey(t *testing.T) {
+	privateRoot, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	token, err := NewBuilderWithSigner(privateRoot).Build()
+	if err != nil {
+		t.Fatalf("build token: %v", err)
+	}
+
+	var nilECDSA *ecdsa.PublicKey
+	_, err = token.AuthorizerFrom(func(*uint32) (stdcrypto.PublicKey, error) {
+		return nilECDSA, nil
+	})
+	if !errors.Is(err, ErrNoPublicKeyAvailable) {
+		t.Fatalf("typed nil *ecdsa.PublicKey: got %v, want %v", err, ErrNoPublicKeyAvailable)
+	}
 }
 
 // Each block verifies with the previous block's key; a tampered previous

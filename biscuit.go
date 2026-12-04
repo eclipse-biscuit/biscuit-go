@@ -6,6 +6,7 @@ package biscuit
 import (
 	"bytes"
 	stdcrypto "crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -587,8 +588,15 @@ func (b *Biscuit) AuthorizerFrom(provider RootKeyProvider, opts ...AuthorizerOpt
 	if rootPublicKey == nil {
 		return nil, ErrNoPublicKeyAvailable
 	}
-	if key, ok := rootPublicKey.(ed25519.PublicKey); ok && len(key) == 0 {
-		return nil, ErrNoPublicKeyAvailable
+	switch key := rootPublicKey.(type) {
+	case ed25519.PublicKey:
+		if len(key) == 0 {
+			return nil, ErrNoPublicKeyAvailable
+		}
+	case *ecdsa.PublicKey:
+		if key == nil {
+			return nil, ErrNoPublicKeyAvailable
+		}
 	}
 	return b.authorizerFor(rootPublicKey, opts...)
 }
