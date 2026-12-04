@@ -1161,3 +1161,68 @@ func TestParseArraysAndMaps(t *testing.T) {
 	_, err = p.Rule(`r($x) <- s($x), [$x].contains(1)`, nil)
 	require.ErrorContains(t, err, "array cannot contain variables")
 }
+
+func TestParserRejectsMalformedConstructs(t *testing.T) {
+	p := New()
+
+	t.Run("fact with trusting clause", func(t *testing.T) {
+		if _, err := p.Block(`foo("bar") trusting authority;`, nil); err == nil {
+			t.Fatal("Block accepted fact with trusting clause")
+		}
+		if _, err := p.Authorizer(`foo("bar") trusting authority;`, nil); err == nil {
+			t.Fatal("Authorizer accepted fact with trusting clause")
+		}
+	})
+
+	t.Run("empty parentheses", func(t *testing.T) {
+		if _, err := p.Check(`check if ()`, nil); err == nil {
+			t.Fatal("Check accepted empty parentheses")
+		}
+		if _, err := p.Check(`check if 1 + ()`, nil); err == nil {
+			t.Fatal("Check accepted empty parentheses in expression")
+		}
+	})
+
+	t.Run("invalid sets", func(t *testing.T) {
+		for _, src := range []string{
+			`a({{1}})`,
+			`a({{,}})`,
+			`a({1, "x"})`,
+		} {
+			if _, err := p.Fact(src, nil); err == nil {
+				t.Fatalf("Fact(%q): expected error, got nil", src)
+			}
+		}
+		if _, err := p.Fact(`a({{s}})`, ParametersMap{"s": biscuit.Set{biscuit.Integer(1)}}); err == nil {
+			t.Fatal("Fact with nested set parameter: expected error, got nil")
+		}
+	})
+
+	t.Run("invalid method arities", func(t *testing.T) {
+		for _, src := range []string{
+			`check if "a".length(1)`,
+			`check if "a".length($x -> true)`,
+			`check if "a".type(1)`,
+			`check if "a".type($x -> true)`,
+			`check if "a".contains()`,
+			`check if "a".contains($x -> true)`,
+			`check if "a".starts_with()`,
+			`check if [1].get()`,
+			`check if [1].all()`,
+			`check if [1].all(true)`,
+			`check if [1].any()`,
+			`check if [1].any(true)`,
+		} {
+			if _, err := p.Check(src, nil); err == nil {
+				t.Fatalf("Check(%q): expected error, got nil", src)
+			}
+		}
+	})
+
+	t.Run("flat negations across rule elements", func(t *testing.T) {
+		src := "check if !false" + strings.Repeat(", !false", 300)
+		if _, err := p.Check(src, nil); err != nil {
+			t.Fatalf("flat negations should not trigger nesting limit: %v", err)
+		}
+	})
+}

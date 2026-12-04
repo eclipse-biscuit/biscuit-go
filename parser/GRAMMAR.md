@@ -57,15 +57,15 @@ Integer literals are signed 64-bit; an operation that overflows is an execution 
 
 ### Date
 
-- Equal: `$date == "2006-01-02T15:04:05Z07:00"`
-- Before (strict): `$date < "2006-01-02T15:04:05Z07:00"`
-- Before: `$date <= "2006-01-02T15:04:05Z07:00"`
-- After (strict): `$date > "2006-01-02T15:04:05Z07:00"`
-- Before: `$date <= "2006-01-02T15:04:05Z07:00"`
+- Equal: `$date == 2006-01-02T15:04:05Z`
+- Before (strict): `$date < 2006-01-02T15:04:05Z`
+- Before: `$date <= 2006-01-02T15:04:05Z`
+- After (strict): `$date > 2006-01-02T15:04:05Z`
+- After: `$date >= 2006-01-02T15:04:05Z`
 
 ### Bytes
 
-- Equal: `$b == "hex:3df97fb5"`
+- Equal: `$b == hex:3df97fb5`
 - Length: `$b.length()`
 
 ### Set

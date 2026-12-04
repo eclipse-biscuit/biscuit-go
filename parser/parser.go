@@ -159,6 +159,10 @@ func checkNesting(source string) error {
 			}
 		case ';':
 			negations = 0
+		case ',':
+			if open == 0 {
+				negations = 0
+			}
 		case '!':
 			if i+1 < len(source) && source[i+1] == '=' {
 				continue

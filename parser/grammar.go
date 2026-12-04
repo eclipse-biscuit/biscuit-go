@@ -175,6 +175,8 @@ func (b *Block) ToBiscuit(parameters ParametersMap) (*biscuit.ParsedBlock, error
 				return nil, err
 			}
 			rules = append(rules, *r)
+		} else if len(e.RuleScopes) > 0 {
+			return nil, errors.New("parser: a fact cannot have a trusting clause")
 		} else {
 			f, err := e.Predicate.toFact(parameters)
 			if err != nil {
@@ -244,6 +246,8 @@ func (b *Authorizer) ToBiscuit(parameters ParametersMap) (*biscuit.ParsedAuthori
 					return nil, err
 				}
 				rules = append(rules, *r)
+			} else if len(be.RuleScopes) > 0 {
+				return nil, errors.New("parser: a fact cannot have a trusting clause")
 			} else {
 				f, err := be.Predicate.toFact(parameters)
 				if err != nil {
@@ -396,8 +400,14 @@ func (b *Braces) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 		if err != nil {
 			return nil, err
 		}
-		if elt.Type() == biscuit.TermTypeVariable {
+		switch elt.Type() {
+		case biscuit.TermTypeVariable:
 			return nil, ErrVariableInSet
+		case biscuit.TermTypeSet:
+			return nil, errors.New("parser: a set cannot contain another set")
+		}
+		if len(set) > 0 && elt.Type() != set[0].Type() {
+			return nil, fmt.Errorf("parser: set elements must have the same type (got %d, want %d)", elt.Type(), set[0].Type())
 		}
 		set = append(set, elt)
 	}
@@ -563,7 +573,7 @@ type ClosureArg struct {
 
 type ExprTerm struct {
 	Term       *Term       `@@`
-	Expression *Expression `| "(" @@? ")"`
+	Expression *Expression `| "(" @@ ")"`
 }
 
 func (e *Expression) ToExpr(expr *biscuit.Expression, parameters ParametersMap) error {
@@ -779,8 +789,23 @@ func (e *OpExpr7) ToExpr(expr *biscuit.Expression, parameters ParametersMap) err
 		*expr = append(*expr, biscuit.ExternBinary{Name: name})
 		return nil
 	}
-	if e.Operator == OpTryOr && (e.Expression == nil || e.Closure != nil) {
-		return errors.New("parser: .try_or() takes a fallback value")
+	switch e.Operator {
+	case OpLength, OpTypeOf:
+		if e.Closure != nil || e.Expression != nil {
+			return errors.New("parser: unary method takes no arguments")
+		}
+	case OpAll, OpAny:
+		if e.Closure == nil {
+			return errors.New("parser: .all() and .any() require a closure argument")
+		}
+	case OpTryOr:
+		if e.Expression == nil || e.Closure != nil {
+			return errors.New("parser: .try_or() takes a fallback value")
+		}
+	default:
+		if e.Closure != nil || e.Expression == nil {
+			return errors.New("parser: method requires one expression argument")
+		}
 	}
 	switch {
 	case e.Closure != nil:
