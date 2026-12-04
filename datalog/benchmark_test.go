@@ -46,10 +46,10 @@ func BenchmarkWorldRunTransitiveClosure(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				w := benchWorld()
 				for _, f := range facts {
-					w.AddFact(f)
+					w.AddFact(NewOrigin(0), f)
 				}
 				for _, r := range rules {
-					w.AddRule(r)
+					w.AddRule(0, DefaultTrustedOrigins(), r)
 				}
 				if err := w.Run(syms); err != nil {
 					b.Fatal(err)
@@ -91,9 +91,9 @@ func BenchmarkWorldRunJoin(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				w := benchWorld()
 				for _, f := range facts {
-					w.AddFact(f)
+					w.AddFact(NewOrigin(0), f)
 				}
-				w.AddRule(rule)
+				w.AddRule(0, DefaultTrustedOrigins(), rule)
 				if err := w.Run(syms); err != nil {
 					b.Fatal(err)
 				}
@@ -119,7 +119,7 @@ func BenchmarkWorldAddFact(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				w := benchWorld()
 				for _, f := range facts {
-					w.AddFact(f)
+					w.AddFact(NewOrigin(0), f)
 				}
 			}
 		})
@@ -139,10 +139,10 @@ func BenchmarkWorldQueryRule(b *testing.B) {
 
 			w := benchWorld()
 			for i := range n {
-				w.AddFact(Fact{Predicate{right, []Term{syms.Insert(fmt.Sprintf("/file%d", i)), read}}})
+				w.AddFact(NewOrigin(0), Fact{Predicate{right, []Term{syms.Insert(fmt.Sprintf("/file%d", i)), read}}})
 			}
-			w.AddFact(Fact{Predicate{resource, []Term{syms.Insert(fmt.Sprintf("/file%d", n-1))}}})
-			w.AddFact(Fact{Predicate{operation, []Term{read}}})
+			w.AddFact(NewOrigin(0), Fact{Predicate{resource, []Term{syms.Insert(fmt.Sprintf("/file%d", n-1))}}})
+			w.AddFact(NewOrigin(0), Fact{Predicate{operation, []Term{read}}})
 
 			query := Rule{
 				Head: Predicate{check, []Term{Variable(0)}},
@@ -156,11 +156,83 @@ func BenchmarkWorldQueryRule(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if res := w.QueryRule(query, syms); len(*res) != 1 {
-					b.Fatalf("got %d results, want 1", len(*res))
+				res, err := w.QueryRule(query, 0, DefaultTrustedOrigins(), syms)
+				if err != nil || len(*res) != 1 {
+					b.Fatalf("got %d results (%v), want 1", len(*res), err)
 				}
 			}
 		})
+	}
+}
+
+// The same check with QueryMatch, which the authorizer uses for a check and
+// a policy: it reads the facts in the order of biscuit-rust and stops at
+// the first match. The facts are added in another order than the sorted
+// one. The world sorts them for its first query ("first") and the queries
+// after it read the sorted copy ("next").
+func BenchmarkWorldQueryMatch(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		syms := &SymbolTable{}
+		right := syms.Insert("right")
+		resource := syms.Insert("resource")
+		operation := syms.Insert("operation")
+		check := syms.Insert("check")
+		read := syms.Insert("read")
+		files := make([]Term, n)
+		for i := range n {
+			files[i] = syms.Insert(fmt.Sprintf("/file%d", i))
+		}
+
+		w := benchWorld()
+		for i := range n {
+			// 7919 is a prime: each file is added one time.
+			w.AddFact(NewOrigin(0), Fact{Predicate{right, []Term{files[i*7919%n], read}}})
+		}
+		w.AddFact(NewOrigin(0), Fact{Predicate{resource, []Term{files[n-1]}}})
+		w.AddFact(NewOrigin(0), Fact{Predicate{operation, []Term{read}}})
+
+		queries := []struct {
+			name string
+			rule Rule
+		}{
+			// check if resource($f), operation($op), right($f, $op)
+			{"join", Rule{
+				Head: Predicate{check, nil},
+				Body: []Predicate{
+					{resource, []Term{Variable(0)}},
+					{operation, []Term{Variable(1)}},
+					{right, []Term{Variable(0), Variable(1)}},
+				},
+			}},
+			// check if right("/file<n-1>", "read")
+			{"one", Rule{
+				Head: Predicate{check, nil},
+				Body: []Predicate{{right, []Term{files[n-1], read}}},
+			}},
+		}
+		for _, query := range queries {
+			b.Run(fmt.Sprintf("%s/rights=%d/first", query.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					fresh := w.Clone()
+					b.StartTimer()
+					matched, err := fresh.QueryMatch(query.rule, DefaultTrustedOrigins(), syms)
+					if err != nil || !matched {
+						b.Fatalf("got %v (%v), want a match", matched, err)
+					}
+				}
+			})
+			b.Run(fmt.Sprintf("%s/rights=%d/next", query.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					matched, err := w.QueryMatch(query.rule, DefaultTrustedOrigins(), syms)
+					if err != nil || !matched {
+						b.Fatalf("got %v (%v), want a match", matched, err)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -219,5 +291,25 @@ func BenchmarkExpressionEvaluate(b *testing.B) {
 		if err != nil || !res.Equal(Bool(true)) {
 			b.Fatal(res, err)
 		}
+	}
+}
+
+// A map term of a token is read before the signatures are checked: the cost
+// of NewMap must not grow with the square of the number of entries.
+func BenchmarkNewMap(b *testing.B) {
+	for _, n := range []int{100, 1000, 10000} {
+		entries := make([]MapEntry, n)
+		for i := range entries {
+			// keys in reverse order, so that the map is not sorted yet
+			entries[i] = MapEntry{Key: Integer(n - i), Value: Integer(i)}
+		}
+		b.Run(fmt.Sprintf("entries=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if len(NewMap(entries...)) != n {
+					b.Fatal("entries are missing")
+				}
+			}
+		})
 	}
 }
