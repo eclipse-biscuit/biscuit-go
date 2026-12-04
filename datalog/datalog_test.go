@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +25,31 @@ func hashVar(s string) Variable {
 		uint32(h[2])<<16 +
 		uint32(h[3])<<24
 	return Variable(id)
+}
+
+// Strings and variables inside a set go through the symbol table like any
+// other term, in facts and in expressions.
+func TestSymbolDebuggerSets(t *testing.T) {
+	syms := &SymbolTable{}
+	dbg := SymbolDebugger{syms}
+	allowed := syms.Insert("allowed")
+	a, b := syms.Insert("A"), syms.Insert("B")
+	op := Variable(syms.Insert("op"))
+
+	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{b, a}}}), `allowed(["A", "B"])`; got != want {
+		t.Fatalf("Predicate(set) = %q, want %q", got, want)
+	}
+	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{}}}), `allowed([])`; got != want {
+		t.Fatalf("Predicate(empty set) = %q, want %q", got, want)
+	}
+	expr := Expression{
+		Value{Set{a, b}},
+		Value{op},
+		BinaryOp{Contains{}},
+	}
+	if got, want := dbg.Expression(expr), `["A", "B"].contains($op)`; got != want {
+		t.Fatalf("Expression(set) = %q, want %q", got, want)
+	}
 }
 
 func TestFamily(t *testing.T) {
@@ -422,6 +449,29 @@ func TestSymbolTableInsertAndSym(t *testing.T) {
 	require.Equal(t, nil, s.Sym("e"))
 }
 
+// An index that no symbol has is printed as such, also when it does not fit
+// in an int.
+func TestSymbolTableStrOutOfRange(t *testing.T) {
+	s := &SymbolTable{"a"}
+	if got := s.Str(0); got != "read" {
+		t.Fatalf("Str(0) = %q, want %q", got, "read")
+	}
+	if got := s.Str(1024); got != "a" {
+		t.Fatalf("Str(1024) = %q, want %q", got, "a")
+	}
+	if got := s.Var(1024); got != "a" {
+		t.Fatalf("Var(1024) = %q, want %q", got, "a")
+	}
+	for _, index := range []String{String(len(DEFAULT_SYMBOLS)), 1023, 1025, math.MaxInt64, math.MaxInt64 + 1, math.MaxUint64} {
+		if got := s.Str(index); !strings.Contains(got, "invalid symbol") {
+			t.Fatalf("Str(%d) = %q, want invalid symbol", index, got)
+		}
+	}
+	if got := s.Var(math.MaxUint32); !strings.Contains(got, "invalid variable") {
+		t.Fatalf("Var(MaxUint32) = %q, want invalid variable", got)
+	}
+}
+
 func TestSymbolTableClone(t *testing.T) {
 	s := new(SymbolTable)
 
@@ -436,6 +486,51 @@ func TestSymbolTableClone(t *testing.T) {
 
 	require.Equal(t, &SymbolTable{"a", "b", "c"}, s)
 	require.Equal(t, &SymbolTable{"a", "b", "c", "d", "e"}, s2)
+
+	// Two clones of a table with spare capacity do not write to the same
+	// memory.
+	s3 := s.Clone()
+	s3.Insert("x")
+	s4 := s.Clone()
+	s4.Insert("y")
+	require.Equal(t, &SymbolTable{"a", "b", "c", "x"}, s3)
+	require.Equal(t, &SymbolTable{"a", "b", "c", "y"}, s4)
+}
+
+// Two clones of a world whose FactSet has spare capacity do not overwrite each
+// other's facts.
+func TestWorldCloneDoesNotAliasFacts(t *testing.T) {
+	syms := &SymbolTable{}
+	p := syms.Insert("p")
+	w := NewWorld()
+	// Append 3 facts so the underlying slice has spare capacity (len 3, cap 4).
+	for i := range 3 {
+		w.AddFact(Fact{Predicate{p, []Term{Integer(i)}}})
+	}
+
+	c1 := w.Clone()
+	c1.AddFact(Fact{Predicate{p, []Term{Integer(10)}}})
+	c2 := w.Clone()
+	c2.AddFact(Fact{Predicate{p, []Term{Integer(20)}}})
+
+	want1 := &FactSet{
+		{Predicate{p, []Term{Integer(0)}}},
+		{Predicate{p, []Term{Integer(1)}}},
+		{Predicate{p, []Term{Integer(2)}}},
+		{Predicate{p, []Term{Integer(10)}}},
+	}
+	want2 := &FactSet{
+		{Predicate{p, []Term{Integer(0)}}},
+		{Predicate{p, []Term{Integer(1)}}},
+		{Predicate{p, []Term{Integer(2)}}},
+		{Predicate{p, []Term{Integer(20)}}},
+	}
+	if !c1.Facts().Equal(want1) {
+		t.Fatalf("c1 facts = %v, want %v", c1.Facts(), want1)
+	}
+	if !c2.Facts().Equal(want2) {
+		t.Fatalf("c2 facts = %v, want %v", c2.Facts(), want2)
+	}
 }
 
 func TestSetEqual(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -505,11 +506,10 @@ func (w *World) QueryRule(rule Rule, syms *SymbolTable) *FactSet {
 }
 
 func (w *World) Clone() *World {
-	newFacts := new(FactSet)
-	*newFacts = *w.facts
+	newFacts := slices.Clone(*w.facts)
 	return &World{
-		facts:     newFacts,
-		rules:     append([]Rule{}, w.rules...),
+		facts:     &newFacts,
+		rules:     slices.Clone(w.rules),
 		runLimits: w.runLimits,
 		clock:     w.clock,
 	}
