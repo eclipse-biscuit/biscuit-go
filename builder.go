@@ -278,6 +278,10 @@ func (u *Unmarshaler) Unmarshal(serialized []byte) (*Biscuit, error) {
 		blocks[i] = block
 	}
 
+	if err := checkProofFormat(container.GetProof(), signedBy); err != nil {
+		return nil, err
+	}
+
 	return &Biscuit{
 		authority:  authority,
 		symbols:    symbols,
@@ -448,6 +452,25 @@ func checkSignedBlockFormat(sb *pb.SignedBlock, signedBy *pb.PublicKey) error {
 		if sb.GetVersion() != signatureVersionV1 {
 			return fmt.Errorf("biscuit: third-party blocks require block signature version %d, got %d", signatureVersionV1, sb.GetVersion())
 		}
+	}
+	return nil
+}
+
+// checkProofFormat rejects a proof that cannot match the last block's next
+// key: a missing proof, a next secret that is not a valid private key for the
+// key's algorithm, or an Ed25519 final signature of the wrong size.
+func checkProofFormat(proof *pb.Proof, lastNextKey *pb.PublicKey) error {
+	switch p := proof.GetContent().(type) {
+	case *pb.Proof_NextSecret:
+		if _, err := crypto.ParseSigner(lastNextKey.GetAlgorithm(), p.NextSecret); err != nil {
+			return err
+		}
+	case *pb.Proof_FinalSignature:
+		if lastNextKey.GetAlgorithm() == pb.PublicKey_Ed25519 && len(p.FinalSignature) != ed25519.SignatureSize {
+			return ErrInvalidSignatureSize
+		}
+	default:
+		return errors.New("biscuit: cannot find proof")
 	}
 	return nil
 }

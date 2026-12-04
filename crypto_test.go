@@ -174,6 +174,75 @@ func TestAuthorizerFromTypedNilECDSAKey(t *testing.T) {
 	}
 }
 
+func TestUnmarshalProofFormat(t *testing.T) {
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	edToken, err := NewBuilder(edPriv).Build()
+	if err != nil {
+		t.Fatalf("build ed25519 token: %v", err)
+	}
+
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate p256 key: %v", err)
+	}
+	ecToken, err := NewBuilderWithSigner(ecPriv).Build()
+	if err != nil {
+		t.Fatalf("build p256 token: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		base      *pb.Biscuit
+		proof     *pb.Proof
+		wantErrIs error
+	}{
+		{
+			name:  "empty proof",
+			base:  edToken.container,
+			proof: &pb.Proof{},
+		},
+		{
+			name:      "short ed25519 next secret",
+			base:      edToken.container,
+			proof:     &pb.Proof{Content: &pb.Proof_NextSecret{NextSecret: []byte{1, 2, 3}}},
+			wantErrIs: ErrInvalidKeySize,
+		},
+		{
+			name:      "short ed25519 final signature",
+			base:      edToken.container,
+			proof:     &pb.Proof{Content: &pb.Proof_FinalSignature{FinalSignature: make([]byte, 63)}},
+			wantErrIs: ErrInvalidSignatureSize,
+		},
+		{
+			name:      "zero p256 next secret",
+			base:      ecToken.container,
+			proof:     &pb.Proof{Content: &pb.Proof_NextSecret{NextSecret: make([]byte, 32)}},
+			wantErrIs: ErrInvalidKeySize,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			container := proto.Clone(tc.base).(*pb.Biscuit)
+			container.Proof = tc.proof
+			raw, err := proto.Marshal(container)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			_, err = Unmarshal(raw)
+			if err == nil {
+				t.Fatalf("Unmarshal(%s): expected error, got nil", tc.name)
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("Unmarshal(%s): got %v, want %v", tc.name, err, tc.wantErrIs)
+			}
+		})
+	}
+}
+
 // Each block verifies with the previous block's key; a tampered previous
 // signature breaks a v1 block even when its own signature is intact.
 func TestBiscuitV1PreviousSignatureBinding(t *testing.T) {
