@@ -178,14 +178,19 @@ func (p Predicate) Equal(p2 Predicate) bool {
 	return true
 }
 
+// Match reports whether the predicate of a fact matches p2, the predicate of
+// a rule body: a variable of p2 matches every term, the other terms must be
+// equal. A fact does not contain variables; one that does matches nothing,
+// as in biscuit-rust, so that it cannot stand for every value.
 func (p Predicate) Match(p2 Predicate) bool {
 	if p.Name != p2.Name || len(p.Terms) != len(p2.Terms) {
 		return false
 	}
 	for i, id := range p.Terms {
-		_, v1 := id.(Variable)
-		_, v2 := p2.Terms[i].(Variable)
-		if v1 || v2 {
+		if _, ok := id.(Variable); ok {
+			return false
+		}
+		if _, ok := p2.Terms[i].(Variable); ok {
 			continue
 		}
 		if !id.Equal(p2.Terms[i]) {
@@ -470,28 +475,7 @@ func (w *World) Run(syms *SymbolTable) error {
 func (w *World) Query(pred Predicate) *FactSet {
 	res := &FactSet{}
 	for _, f := range *w.facts {
-		if f.Name != pred.Name {
-			continue
-		}
-
-		// if the predicate has a different number of IDs
-		// the fact must not match
-		if len(f.Terms) != len(pred.Terms) {
-			continue
-		}
-
-		matches := true
-		for i := 0; i < len(pred.Terms); i++ {
-			fID := f.Terms[i]
-			pID := pred.Terms[i]
-
-			if pID.Type() != TermTypeVariable && !fID.Equal(pID) {
-				matches = false
-				break
-			}
-		}
-
-		if matches {
+		if f.Match(pred) {
 			res.Insert(f)
 		}
 	}
@@ -619,14 +603,17 @@ func combine(
 		if matching {
 			if complete_vars := vars.Complete(); complete_vars != nil {
 				valid := true
-				for _, e := range expressions {
-					r, err := e.Evaluate(complete_vars, syms)
-					if err != nil {
-						return nil, err
-					}
-					if !r.Equal(Bool(true)) {
-						valid = false
-						break
+				if len(expressions) > 0 {
+					scratch := syms.scratch()
+					for _, e := range expressions {
+						r, err := e.Evaluate(complete_vars, scratch)
+						if err != nil {
+							return nil, err
+						}
+						if !r.Equal(Bool(true)) {
+							valid = false
+							break
+						}
 					}
 				}
 

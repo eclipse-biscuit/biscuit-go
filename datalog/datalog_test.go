@@ -691,6 +691,73 @@ func TestWorldQueryBytesAndSetTerms(t *testing.T) {
 	require.Len(t, *res, 2)
 }
 
+// A fact has no variables. One that has a variable matches no predicate in
+// either QueryRule or Query: it does not stand for every value.
+func TestFactWithVariableMatchesNothing(t *testing.T) {
+	w := NewWorld()
+	syms := &SymbolTable{}
+	approved := syms.Insert("approved")
+	file := syms.Insert("file1")
+
+	w.AddFact(Fact{Predicate{approved, []Term{Variable(1), Variable(2)}}})
+
+	for _, body := range []Predicate{
+		{approved, []Term{file, Integer(42)}},
+		{approved, []Term{Variable(3), Integer(42)}},
+		{approved, []Term{Variable(3), Variable(4)}},
+	} {
+		if got := w.Query(body); len(*got) != 0 {
+			t.Fatalf("Query(%v) = %v, want empty", body, *got)
+		}
+		rule := Rule{Head: Predicate{Name: syms.Insert("query")}, Body: []Predicate{body}}
+		if got := w.QueryRule(rule, syms); len(*got) != 0 {
+			t.Fatalf("QueryRule(%v) = %v, want empty", body, *got)
+		}
+	}
+
+	// A fact without variables still matches.
+	w.AddFact(Fact{Predicate{approved, []Term{file, Integer(42)}}})
+	body := Predicate{approved, []Term{Variable(3), Integer(42)}}
+	if got := w.Query(body); len(*got) != 1 {
+		t.Fatalf("Query(%v) len = %d, want 1", body, len(*got))
+	}
+	rule := Rule{Head: Predicate{Name: syms.Insert("query")}, Body: []Predicate{body}}
+	if got := w.QueryRule(rule, syms); len(*got) != 1 {
+		t.Fatalf("QueryRule(%v) len = %d, want 1", body, len(*got))
+	}
+}
+
+// A string that an expression makes gets a symbol for one binding only: the
+// table of the world does not grow during rule or query evaluation.
+func TestExpressionStringIsTemporary(t *testing.T) {
+	syms := &SymbolTable{}
+	x, y := syms.Insert("x"), syms.Insert("y")
+	value := syms.Insert("value")
+	// value($v), !("x" + "y" == $v)
+	rule := Rule{
+		Head: Predicate{syms.Insert("ok"), []Term{Variable(0)}},
+		Body: []Predicate{{value, []Term{Variable(0)}}},
+		Expressions: []Expression{
+			{Value{x}, Value{y}, BinaryOp{Add{}}, Value{Variable(0)}, BinaryOp{Equal{}}, UnaryOp{Negate{}}},
+		},
+	}
+	w := NewWorld(WithMaxDuration(time.Minute))
+	w.AddFact(Fact{Predicate{value, []Term{x}}})
+	w.AddFact(Fact{Predicate{value, []Term{y}}})
+	w.AddRule(rule)
+	before := slices.Clone(*syms)
+
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	if got := w.QueryRule(rule, syms); len(*got) != 2 {
+		t.Fatalf("QueryRule() len = %d, want 2", len(*got))
+	}
+	if !slices.Equal(before, *syms) {
+		t.Fatalf("symbol table mutated: got %v, want %v", *syms, before)
+	}
+}
+
 func TestWorldRunLimits(t *testing.T) {
 	syms := &SymbolTable{}
 	a := syms.Insert("A")
