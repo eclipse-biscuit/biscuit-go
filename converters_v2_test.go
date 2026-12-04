@@ -4,7 +4,10 @@
 package biscuit
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -811,5 +814,78 @@ func TestUnmarshalRejectsMissingRequiredFields(t *testing.T) {
 				t.Fatalf("Unmarshal(%s): expected error, got nil", name)
 			}
 		})
+	}
+}
+
+// A string that is not valid UTF-8 is refused in blocks and saved policies,
+// matching biscuit-rust.
+func TestBlockConvertRefusesInvalidUTF8(t *testing.T) {
+	if _, err := protoBlockToTokenBlock(&pb.Block{Version: proto.Uint32(3), Symbols: []string{"abc", "a\xff"}}); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("protoBlockToTokenBlock(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+	if _, err := protoBlockToTokenBlock(&pb.Block{Version: proto.Uint32(3), Context: proto.String("a\xff")}); err == nil || !strings.Contains(err.Error(), "the context is not valid UTF-8") {
+		t.Fatalf("protoBlockToTokenBlock(bad context) = %v, want invalid UTF-8 context error", err)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	builder := NewBuilder(priv)
+	if err := builder.AddAuthorityFact(Fact{Predicate{Name: "resource", IDs: []Term{String("a\xff")}}}); err != nil {
+		t.Fatalf("AddAuthorityFact: %v", err)
+	}
+	if _, err := builder.Build(); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("Build(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+
+	ctxBuilder := NewBuilder(priv)
+	ctxBuilder.SetContext("a\xff")
+	if _, err := ctxBuilder.Build(); err == nil || !strings.Contains(err.Error(), "the context is not valid UTF-8") {
+		t.Fatalf("Build(bad context) = %v, want invalid UTF-8 context error", err)
+	}
+	ctxBuilder.SetContext("valid")
+	tok, err := ctxBuilder.Build()
+	if err != nil {
+		t.Fatalf("Build(valid context) = %v", err)
+	}
+
+	block := tok.CreateBlock()
+	if err := block.AddFact(Fact{Predicate{Name: "tag", IDs: []Term{String("a\xff")}}}); err != nil {
+		t.Fatalf("block.AddFact: %v", err)
+	}
+	if _, err := tok.Append(rand.Reader, block.Build()); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("Append(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+
+	ctxBlock := tok.CreateBlock()
+	ctxBlock.SetContext("a\xff")
+	if _, err := tok.Append(rand.Reader, ctxBlock.Build()); err == nil || !strings.Contains(err.Error(), "the context is not valid UTF-8") {
+		t.Fatalf("Append(bad context) = %v, want invalid UTF-8 context error", err)
+	}
+
+	auth, err := tok.Authorizer(pub)
+	if err != nil {
+		t.Fatalf("Authorizer: %v", err)
+	}
+	auth.AddFact(Fact{Predicate{Name: "resource", IDs: []Term{String("a\xff")}}})
+	if _, err := auth.SerializePolicies(); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("SerializePolicies(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+
+	rawPolicies, err := proto.Marshal(&pb.AuthorizerPolicies{
+		Version: proto.Uint32(MaxSchemaVersion),
+		Symbols: []string{"a\xff"},
+	})
+	if err != nil {
+		t.Fatalf("marshal policies: %v", err)
+	}
+	auth2, err := tok.Authorizer(pub)
+	if err != nil {
+		t.Fatalf("Authorizer: %v", err)
+	}
+	if err := auth2.LoadPolicies(rawPolicies); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("LoadPolicies(bad symbol) = %v, want invalid UTF-8 symbol error", err)
 	}
 }

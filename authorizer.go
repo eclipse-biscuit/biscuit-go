@@ -353,6 +353,9 @@ func (v *authorizer) LoadPolicies(authorizerPolicies []byte) error {
 }
 
 func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
+	if err := checkUTF8(pbPolicies.Symbols, ""); err != nil {
+		return fmt.Errorf("verifier: load policies v1: %w", err)
+	}
 	policySymbolTable := datalog.SymbolTable(pbPolicies.Symbols)
 	v.symbols = v.baseSymbols.Clone()
 	v.symbols.Extend(&policySymbolTable)
@@ -473,6 +476,10 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 		}
 
 		protoPolicies[i] = protoPolicy
+	}
+
+	if err := checkUTF8(*v.symbols, ""); err != nil {
+		return nil, fmt.Errorf("verifier: serialize policies: %w", err)
 	}
 
 	version := MaxSchemaVersion
