@@ -675,3 +675,24 @@ func TestFromStringConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestExpressionTermErrors(t *testing.T) {
+	p := New()
+
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"unbound param in check", func() error { _, err := p.Check(`check if resource($r), $r == {missing}`, nil); return err }},
+		{"unbound param in rule", func() error { _, err := p.Rule(`ok($r) <- resource($r), $r == {missing}`, nil); return err }},
+		{"unbound param in policy", func() error { _, err := p.Policy(`allow if resource($r), $r == {missing}`, nil); return err }},
+		{"variable in set inside expression", func() error { _, err := p.Check(`check if resource($r), [$r].contains("a")`, nil); return err }},
+		{"invalid date in expression", func() error { _, err := p.Check(`check if time($t), $t < 2025-99-99T00:00:00Z`, nil); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.fn(); err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+		})
+	}
+}
