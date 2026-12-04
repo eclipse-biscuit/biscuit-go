@@ -204,12 +204,33 @@ func (u *Unmarshaler) Unmarshal(serialized []byte) (*Biscuit, error) {
 		symbols.Extend(blocks[i].symbols)
 	}
 
+	if err := checkProofFormat(container.Proof); err != nil {
+		return nil, err
+	}
+
 	return &Biscuit{
 		authority: authority,
 		symbols:   symbols,
 		blocks:    blocks,
 		container: container,
 	}, nil
+}
+
+func checkProofFormat(proof *pb.Proof) error {
+	switch p := proof.GetContent().(type) {
+	case *pb.Proof_NextSecret:
+		if len(p.NextSecret) != ed25519.SeedSize {
+			return ErrInvalidKeySize
+		}
+		return nil
+	case *pb.Proof_FinalSignature:
+		if len(p.FinalSignature) != ed25519.SignatureSize {
+			return ErrInvalidSignatureSize
+		}
+		return nil
+	default:
+		return errors.New("biscuit: cannot find proof")
+	}
 }
 
 type BlockBuilder interface {

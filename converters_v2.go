@@ -24,6 +24,9 @@ func tokenFactToProtoFactV2(input datalog.Fact) (*pb.FactV2, error) {
 }
 
 func protoFactToTokenFactV2(input *pb.FactV2) (*datalog.Fact, error) {
+	if input == nil {
+		return nil, errors.New("biscuit: nil proto FactV2")
+	}
 	pred, err := protoPredicateToTokenPredicateV2(input.Predicate)
 	if err != nil {
 		return nil, err
@@ -51,6 +54,9 @@ func tokenPredicateToProtoPredicateV2(input datalog.Predicate) (*pb.PredicateV2,
 }
 
 func protoPredicateToTokenPredicateV2(input *pb.PredicateV2) (*datalog.Predicate, error) {
+	if input == nil || input.Name == nil {
+		return nil, errors.New("biscuit: proto PredicateV2 without a name")
+	}
 	Terms := make([]datalog.Term, len(input.Terms))
 	for i, id := range input.Terms {
 		dlid, err := protoIDToTokenIDV2(id)
@@ -141,7 +147,7 @@ func tokenIDToProtoIDV2(input datalog.Term) (*pb.TermV2, error) {
 
 func protoIDToTokenIDV2(input *pb.TermV2) (*datalog.Term, error) {
 	var id datalog.Term
-	switch input.Content.(type) {
+	switch input.GetContent().(type) {
 	case *pb.TermV2_String_:
 		id = datalog.String(input.GetString_())
 	case *pb.TermV2_Date:
@@ -155,7 +161,7 @@ func protoIDToTokenIDV2(input *pb.TermV2) (*datalog.Term, error) {
 	case *pb.TermV2_Bool:
 		id = datalog.Bool(input.GetBool())
 	case *pb.TermV2_Set:
-		elts := input.GetSet().Set
+		elts := input.GetSet().GetSet()
 		if len(elts) == 0 {
 			return nil, errors.New("biscuit: failed to convert proto ID to token ID: set cannot be empty")
 		}
@@ -186,7 +192,7 @@ func protoIDToTokenIDV2(input *pb.TermV2) (*datalog.Term, error) {
 		}
 		id = datalogSet
 	default:
-		return nil, fmt.Errorf("biscuit: failed to convert proto ID to token ID: unsupported id type: %T", input.Content)
+		return nil, fmt.Errorf("biscuit: failed to convert proto ID to token ID: unsupported id type: %T", input.GetContent())
 	}
 
 	return &id, nil
@@ -224,6 +230,9 @@ func tokenRuleToProtoRuleV2(input datalog.Rule) (*pb.RuleV2, error) {
 }
 
 func protoRuleToTokenRuleV2(input *pb.RuleV2) (*datalog.Rule, error) {
+	if input == nil {
+		return nil, errors.New("biscuit: nil proto RuleV2")
+	}
 	body := make([]datalog.Predicate, len(input.Body))
 	for i, predicateV2 := range input.Body {
 		b, err := protoPredicateToTokenPredicateV2(predicateV2)
@@ -286,9 +295,12 @@ func tokenExpressionToProtoExpressionV2(input datalog.Expression) (*pb.Expressio
 }
 
 func protoExpressionToTokenExpressionV2(input *pb.ExpressionV2) (datalog.Expression, error) {
+	if input == nil {
+		return nil, errors.New("biscuit: nil proto ExpressionV2")
+	}
 	expr := make(datalog.Expression, len(input.Ops))
 	for i, op := range input.Ops {
-		switch op.Content.(type) {
+		switch op.GetContent().(type) {
 		case *pb.Op_Value:
 			id, err := protoIDToTokenIDV2(op.GetValue())
 			if err != nil {
@@ -308,7 +320,7 @@ func protoExpressionToTokenExpressionV2(input *pb.ExpressionV2) (datalog.Express
 			}
 			expr[i] = datalog.BinaryOp{BinaryOpFunc: op}
 		default:
-			return nil, fmt.Errorf("biscuit: unsupported proto expression type: %T", op.Content)
+			return nil, fmt.Errorf("biscuit: unsupported proto expression type: %T", op.GetContent())
 		}
 	}
 	return expr, nil
@@ -330,6 +342,9 @@ func tokenExprUnaryToProtoExprUnary(op datalog.UnaryOp) (*pb.OpUnary, error) {
 }
 
 func protoExprUnaryToTokenExprUnary(op *pb.OpUnary) (datalog.UnaryOpFunc, error) {
+	if op == nil || op.Kind == nil {
+		return nil, errors.New("biscuit: proto OpUnary without a kind")
+	}
 	var unaryOp datalog.UnaryOpFunc
 	switch *op.Kind {
 	case pb.OpUnary_Negate:
@@ -388,6 +403,9 @@ func tokenExprBinaryToProtoExprBinary(op datalog.BinaryOp) (*pb.OpBinary, error)
 }
 
 func protoExprBinaryToTokenExprBinary(op *pb.OpBinary) (datalog.BinaryOpFunc, error) {
+	if op == nil || op.Kind == nil {
+		return nil, errors.New("biscuit: proto OpBinary without a kind")
+	}
 	var binaryOp datalog.BinaryOpFunc
 	switch *op.Kind {
 	case pb.OpBinary_LessThan:
@@ -446,6 +464,9 @@ func tokenCheckToProtoCheckV2(input datalog.Check) (*pb.CheckV2, error) {
 }
 
 func protoCheckToTokenCheckV2(input *pb.CheckV2) (*datalog.Check, error) {
+	if input == nil {
+		return nil, errors.New("biscuit: nil proto CheckV2")
+	}
 	queries := make([]datalog.Rule, len(input.Queries))
 	for i, query := range input.Queries {
 		q, err := protoRuleToTokenRuleV2(query)

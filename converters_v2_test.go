@@ -758,3 +758,58 @@ func TestBlockConvertV2(t *testing.T) {
 	_, err = protoBlockToTokenBlock(pbBlock)
 	require.Error(t, err)
 }
+
+// The protobuf library does not check required fields of a message below a
+// oneof. Unmarshal reads a token before its signatures are checked: it must
+// refuse a block where such a field is missing without panicking.
+func TestUnmarshalRejectsMissingRequiredFields(t *testing.T) {
+	expression := func(ops ...*pb.Op) *pb.Block {
+		return &pb.Block{
+			Version: proto.Uint32(MaxSchemaVersion),
+			ChecksV2: []*pb.CheckV2{{Queries: []*pb.RuleV2{{
+				Head:        &pb.PredicateV2{Name: proto.Uint64(0)},
+				Expressions: []*pb.ExpressionV2{{Ops: ops}},
+			}}}},
+		}
+	}
+	fact := func(term *pb.TermV2) *pb.Block {
+		return &pb.Block{
+			Version: proto.Uint32(MaxSchemaVersion),
+			FactsV2: []*pb.FactV2{{Predicate: &pb.PredicateV2{Name: proto.Uint64(0), Terms: []*pb.TermV2{term}}}},
+		}
+	}
+	value := &pb.Op{Content: &pb.Op_Value{Value: &pb.TermV2{Content: &pb.TermV2_Bool{Bool: true}}}}
+	unary := &pb.Op{Content: &pb.Op_Unary{Unary: &pb.OpUnary{}}}
+	binary := &pb.Op{Content: &pb.Op_Binary{Binary: &pb.OpBinary{}}}
+
+	for name, block := range map[string]*pb.Block{
+		"unary operation without a kind":  expression(value, unary),
+		"binary operation without a kind": expression(value, value, binary),
+		"operation without content":       expression(value, &pb.Op{}),
+		"value without content":           expression(&pb.Op{Content: &pb.Op_Value{Value: &pb.TermV2{}}}),
+		"set element without content":     fact(&pb.TermV2{Content: &pb.TermV2_Set{Set: &pb.TermSet{Set: []*pb.TermV2{{}}}}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			options := proto.MarshalOptions{AllowPartial: true}
+			marshalled, err := options.Marshal(block)
+			if err != nil {
+				t.Fatalf("marshal block: %v", err)
+			}
+			token, err := options.Marshal(&pb.Biscuit{
+				Authority: &pb.SignedBlock{
+					Block:     marshalled,
+					NextKey:   &pb.PublicKey{Algorithm: pb.PublicKey_Ed25519.Enum(), Key: make([]byte, 32)},
+					Signature: make([]byte, 64),
+				},
+				Proof: &pb.Proof{Content: &pb.Proof_NextSecret{NextSecret: make([]byte, 32)}},
+			})
+			if err != nil {
+				t.Fatalf("marshal token: %v", err)
+			}
+
+			if _, err = Unmarshal(token); err == nil {
+				t.Fatalf("Unmarshal(%s): expected error, got nil", name)
+			}
+		})
+	}
+}
