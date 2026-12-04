@@ -1354,3 +1354,52 @@ func TestWorldRunTimeoutWithinRule(t *testing.T) {
 	require.ErrorIs(t, w.Run(syms), ErrWorldRunLimitTimeout)
 	require.Less(t, time.Since(start), time.Second)
 }
+
+func TestWorldQueryRuleTimeout(t *testing.T) {
+	syms := &SymbolTable{}
+	p := syms.Insert("p")
+	q := syms.Insert("q")
+	none := syms.Insert("none")
+
+	w := NewWorld(WithMaxDuration(10 * time.Millisecond))
+	for i := range 200 {
+		w.AddFact(testOrigin, Fact{Predicate{q, []Term{Integer(i)}}})
+	}
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	rule := Rule{
+		Head: Predicate{p, []Term{Variable(0)}},
+		Body: []Predicate{
+			{q, []Term{Variable(0)}},
+			{q, []Term{Variable(1)}},
+			{q, []Term{Variable(2)}},
+			{none, []Term{Variable(3)}},
+		},
+	}
+
+	start := time.Now()
+	_, err := w.QueryRule(rule, AuthorizerBlockID, testTrusted, syms)
+	if !errors.Is(err, ErrWorldRunLimitTimeout) {
+		t.Fatalf("QueryRule: got %v, want %v", err, ErrWorldRunLimitTimeout)
+	}
+	if time.Since(start) >= time.Second {
+		t.Fatalf("QueryRule took too long: %v", time.Since(start))
+	}
+}
+
+func TestWorldQueryFactWithVariableMatchesNothing(t *testing.T) {
+	syms := &SymbolTable{}
+	p := syms.Insert("p")
+	x := Variable(syms.Insert("x"))
+
+	w := NewWorld()
+	w.AddFact(testOrigin, Fact{Predicate{p, []Term{x}}})
+	w.AddFact(testOrigin, Fact{Predicate{p, []Term{Integer(1)}}})
+
+	got := w.Query(testTrusted, Predicate{p, []Term{x}})
+	if len(*got) != 1 || !(*got)[0].Equal(Predicate{p, []Term{Integer(1)}}) {
+		t.Fatalf("World.Query matched variable fact: got %v", *got)
+	}
+}

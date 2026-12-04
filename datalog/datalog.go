@@ -440,9 +440,9 @@ func WithMaxIterations(maxIterations int) WorldOption {
 	}
 }
 
-// WithMaxDuration sets the time limit of Run. QueryMatch and QueryMatchAll
-// have the time that is left of the last Run: the rules, the checks and the
-// policies of an authorization share one time limit, as in biscuit-rust.
+// WithMaxDuration sets the time limit of Run. QueryRule, QueryMatch and
+// QueryMatchAll have the time that is left of the last Run: the rules,
+// queries, checks and policies share one time limit, as in biscuit-rust.
 // The limit stops a join, and the closures of an expression.
 func WithMaxDuration(maxDuration time.Duration) WorldOption {
 	return func(w *World) {
@@ -634,9 +634,8 @@ func (w *World) now() time.Time {
 // generated facts, as in biscuit-rust: a world that is already complete is
 // not an error, however many facts it has.
 //
-// The time limit starts here. QueryMatch and QueryMatchAll, which the
-// authorizer calls after Run for its checks and its policies, have the
-// time that is left of it.
+// The time limit starts here. QueryRule, QueryMatch and QueryMatchAll, which
+// the authorizer calls after Run, have the time that is left of it.
 func (w *World) Run(syms *SymbolTable) error {
 	deadline := w.now().Add(w.runLimits.maxDuration)
 	w.deadline, w.timed = deadline, true
@@ -692,25 +691,12 @@ func (w *World) Run(syms *SymbolTable) error {
 }
 
 // Query returns the facts of the trusted origins matching the predicate,
-// where a variable matches any term.
+// where a variable in pred matches any non-variable term.
 func (w *World) Query(trusted TrustedOrigins, pred Predicate) *FactSet {
 	res := &FactSet{}
 	for _, fo := range w.visibleFacts(trusted) {
-		f := fo.fact
-		if f.Name != pred.Name || len(f.Terms) != len(pred.Terms) {
-			continue
-		}
-
-		matches := true
-		for i := 0; i < len(pred.Terms); i++ {
-			if pID := pred.Terms[i]; pID.Type() != TermTypeVariable && !f.Terms[i].Equal(pID) {
-				matches = false
-				break
-			}
-		}
-
-		if matches {
-			res.Insert(f)
+		if fo.fact.Match(pred) {
+			res.Insert(fo.fact)
 		}
 	}
 	return res
@@ -719,10 +705,12 @@ func (w *World) Query(trusted TrustedOrigins, pred Predicate) *FactSet {
 // QueryRule returns the facts the rule, from block blockID, derives from the
 // facts of the trusted origins. An error from an expression (overflow,
 // division by zero, type mismatch) is returned rather than treated as a
-// non-match.
+// non-match. After a Run, QueryRule has the time left of the run limit and
+// returns ErrWorldRunLimitTimeout if a join or closure exceeds it; a world
+// that was not run has no time limit.
 func (w *World) QueryRule(rule Rule, blockID BlockID, trusted TrustedOrigins, syms *SymbolTable) (*FactSet, error) {
 	newFacts := &FactSet{}
-	err := rule.apply(blockID, w.visibleFacts(trusted), syms, w.externs, nil, func(_ Origin, f Fact) {
+	err := rule.apply(blockID, w.visibleFacts(trusted), syms, w.externs, w.queryBudget(), func(_ Origin, f Fact) {
 		newFacts.Insert(f)
 	})
 	if err != nil {

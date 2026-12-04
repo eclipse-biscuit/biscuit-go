@@ -483,7 +483,7 @@ func (v *authorizer) Query(rule Rule) (FactSet, error) {
 	q := rule.convert(v.symbols)
 	facts, err := v.world.QueryRule(q, datalog.AuthorizerBlockID, v.trustedOrigins(q.Scopes, datalog.DefaultTrustedOrigins(), datalog.AuthorizerBlockID), v.symbols)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrExecution, err)
+		return nil, runError(err)
 	}
 
 	result := make([]Fact, 0, len(*facts))
@@ -676,6 +676,11 @@ func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
 	return nil
 }
 
+// SerializePolicies encodes the facts, rules, checks and policies added to
+// the authorizer. The AuthorizerPolicies protobuf schema carries neither
+// authorizer-level scopes nor a public key table, so authorizer scopes are
+// not preserved and rules, checks or policies with a public-key trusting
+// clause return an error.
 func (v *authorizer) SerializePolicies() ([]byte, error) {
 	if v.dirty {
 		return nil, errors.New("verifier: can't serialize after world has been run")

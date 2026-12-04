@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/stretchr/testify/require"
@@ -599,5 +600,49 @@ func TestLoadPoliciesKeepsSymbols(t *testing.T) {
 	world := loader.PrintWorld()
 	for _, want := range []string{`second("second_value")`, `before("load")`, `resource("file1")`} {
 		require.Contains(t, world, want)
+	}
+}
+
+func TestAuthorizerQueryTimeout(t *testing.T) {
+	publicRoot, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	builder := NewBuilder(privateRoot)
+	for i := range 200 {
+		if err := builder.AddAuthorityFact(Fact{Predicate{Name: "q", IDs: []Term{Integer(i)}}}); err != nil {
+			t.Fatalf("add fact: %v", err)
+		}
+	}
+	token, err := builder.Build()
+	if err != nil {
+		t.Fatalf("build token: %v", err)
+	}
+
+	auth, err := token.AuthorizerFrom(RootKey(publicRoot), WithWorldOptions(datalog.WithMaxDuration(10*time.Millisecond)))
+	if err != nil {
+		t.Fatalf("authorizer: %v", err)
+	}
+
+	query := Rule{
+		Head: Predicate{Name: "out", IDs: []Term{Variable("a")}},
+		Body: []Predicate{
+			{Name: "q", IDs: []Term{Variable("a")}},
+			{Name: "q", IDs: []Term{Variable("b")}},
+			{Name: "q", IDs: []Term{Variable("c")}},
+			{Name: "none", IDs: []Term{Variable("d")}},
+		},
+	}
+
+	start := time.Now()
+	_, err = auth.Query(query)
+	if !errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+		t.Fatalf("Query: got %v, want %v", err, datalog.ErrWorldRunLimitTimeout)
+	}
+	if errors.Is(err, ErrExecution) {
+		t.Fatalf("Query timeout should not be wrapped in ErrExecution: %v", err)
+	}
+	if time.Since(start) >= time.Second {
+		t.Fatalf("Query took too long: %v", time.Since(start))
 	}
 }
