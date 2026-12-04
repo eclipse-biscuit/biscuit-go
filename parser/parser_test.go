@@ -4,6 +4,7 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -694,5 +695,15 @@ func TestExpressionTermErrors(t *testing.T) {
 				t.Fatalf("%s: expected error, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestFactWithVariableInBlock(t *testing.T) {
+	p := New()
+	if _, err := p.Block(`right($file, "read");`, nil); !errors.Is(err, ErrVariableInFact) {
+		t.Fatalf("Block with variable in fact: got %v, want %v", err, ErrVariableInFact)
+	}
+	if _, err := p.Authorizer(`right($file, "read");`, nil); !errors.Is(err, ErrVariableInFact) {
+		t.Fatalf("Authorizer with variable in fact: got %v, want %v", err, ErrVariableInFact)
 	}
 }
