@@ -38,6 +38,53 @@ jobs:
           go-version: stable
       - run: make lint
 
+  licenses:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      DASH_VERSION: 1.1.0
+      DASH_SHA256: ba4e84e1981f0e51f92a42ec8fc8b9668dabb08d1279afde46b8414e11752b06
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Cache the Eclipse Dash license tool
+        id: dash-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dash-licenses.jar
+          key: dash-licenses-${{ env.DASH_VERSION }}
+      - name: Download the Eclipse Dash license tool
+        if: steps.dash-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o dash-licenses.jar \
+            https://clementd-files.cellar-c2.services.clever-cloud.com/org.eclipse.dash.licenses-$DASH_VERSION.jar
+      - name: Verify the Eclipse Dash license tool
+        run: echo "$DASH_SHA256  dash-licenses.jar" | sha256sum -c
+      - name: Check dependency licenses
+        # the tool exits with the number of dependencies that are not approved
+        shell: bash
+        run: |
+          go list -deps -f '{{with .Module}}{{if .Version}}{{.Path}} {{.Version}}{{end}}{{end}}' ./... \
+            | sort -u \
+            | awk '{
+                n = split($1, p, "/"); ns = p[1]
+                for (i = 2; i < n; i++) ns = ns "%2F" p[i]
+                print "go/golang/" ns "/" p[n] "/" $2
+              }' \
+            | java -jar dash-licenses.jar -summary DEPENDENCIES -
+      - name: Upload the license summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependencies-licenses
+          path: DEPENDENCIES
+
   apidiff:
     runs-on: ubuntu-latest
     if: github.base_ref
