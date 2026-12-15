@@ -4,7 +4,10 @@
 package biscuit
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -757,4 +760,132 @@ func TestBlockConvertV2(t *testing.T) {
 	pbBlock.Version = proto.Uint32(version)
 	_, err = protoBlockToTokenBlock(pbBlock)
 	require.Error(t, err)
+}
+
+// The protobuf library does not check required fields of a message below a
+// oneof. Unmarshal reads a token before its signatures are checked: it must
+// refuse a block where such a field is missing without panicking.
+func TestUnmarshalRejectsMissingRequiredFields(t *testing.T) {
+	expression := func(ops ...*pb.Op) *pb.Block {
+		return &pb.Block{
+			Version: proto.Uint32(MaxSchemaVersion),
+			ChecksV2: []*pb.CheckV2{{Queries: []*pb.RuleV2{{
+				Head:        &pb.PredicateV2{Name: proto.Uint64(0)},
+				Expressions: []*pb.ExpressionV2{{Ops: ops}},
+			}}}},
+		}
+	}
+	fact := func(term *pb.TermV2) *pb.Block {
+		return &pb.Block{
+			Version: proto.Uint32(MaxSchemaVersion),
+			FactsV2: []*pb.FactV2{{Predicate: &pb.PredicateV2{Name: proto.Uint64(0), Terms: []*pb.TermV2{term}}}},
+		}
+	}
+	value := &pb.Op{Content: &pb.Op_Value{Value: &pb.TermV2{Content: &pb.TermV2_Bool{Bool: true}}}}
+	unary := &pb.Op{Content: &pb.Op_Unary{Unary: &pb.OpUnary{}}}
+	binary := &pb.Op{Content: &pb.Op_Binary{Binary: &pb.OpBinary{}}}
+
+	for name, block := range map[string]*pb.Block{
+		"unary operation without a kind":  expression(value, unary),
+		"binary operation without a kind": expression(value, value, binary),
+		"operation without content":       expression(value, &pb.Op{}),
+		"value without content":           expression(&pb.Op{Content: &pb.Op_Value{Value: &pb.TermV2{}}}),
+		"set element without content":     fact(&pb.TermV2{Content: &pb.TermV2_Set{Set: &pb.TermSet{Set: []*pb.TermV2{{}}}}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			options := proto.MarshalOptions{AllowPartial: true}
+			marshalled, err := options.Marshal(block)
+			if err != nil {
+				t.Fatalf("marshal block: %v", err)
+			}
+			token, err := options.Marshal(&pb.Biscuit{
+				Authority: &pb.SignedBlock{
+					Block:     marshalled,
+					NextKey:   &pb.PublicKey{Algorithm: pb.PublicKey_Ed25519.Enum(), Key: make([]byte, 32)},
+					Signature: make([]byte, 64),
+				},
+				Proof: &pb.Proof{Content: &pb.Proof_NextSecret{NextSecret: make([]byte, 32)}},
+			})
+			if err != nil {
+				t.Fatalf("marshal token: %v", err)
+			}
+
+			if _, err = Unmarshal(token); err == nil {
+				t.Fatalf("Unmarshal(%s): expected error, got nil", name)
+			}
+		})
+	}
+}
+
+// A string that is not valid UTF-8 is refused in blocks and saved policies,
+// matching biscuit-rust.
+func TestBlockConvertRefusesInvalidUTF8(t *testing.T) {
+	if _, err := protoBlockToTokenBlock(&pb.Block{Version: proto.Uint32(3), Symbols: []string{"abc", "a\xff"}}); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("protoBlockToTokenBlock(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+	if _, err := protoBlockToTokenBlock(&pb.Block{Version: proto.Uint32(3), Context: proto.String("a\xff")}); err == nil || !strings.Contains(err.Error(), "the context is not valid UTF-8") {
+		t.Fatalf("protoBlockToTokenBlock(bad context) = %v, want invalid UTF-8 context error", err)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	builder := NewBuilder(priv)
+	if err := builder.AddAuthorityFact(Fact{Predicate{Name: "resource", IDs: []Term{String("a\xff")}}}); err != nil {
+		t.Fatalf("AddAuthorityFact: %v", err)
+	}
+	if _, err := builder.Build(); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("Build(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+
+	ctxBuilder := NewBuilder(priv)
+	ctxBuilder.SetContext("a\xff")
+	if _, err := ctxBuilder.Build(); err == nil || !strings.Contains(err.Error(), "the context is not valid UTF-8") {
+		t.Fatalf("Build(bad context) = %v, want invalid UTF-8 context error", err)
+	}
+	ctxBuilder.SetContext("valid")
+	tok, err := ctxBuilder.Build()
+	if err != nil {
+		t.Fatalf("Build(valid context) = %v", err)
+	}
+
+	block := tok.CreateBlock()
+	if err := block.AddFact(Fact{Predicate{Name: "tag", IDs: []Term{String("a\xff")}}}); err != nil {
+		t.Fatalf("block.AddFact: %v", err)
+	}
+	if _, err := tok.Append(rand.Reader, block.Build()); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("Append(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+
+	ctxBlock := tok.CreateBlock()
+	ctxBlock.SetContext("a\xff")
+	if _, err := tok.Append(rand.Reader, ctxBlock.Build()); err == nil || !strings.Contains(err.Error(), "the context is not valid UTF-8") {
+		t.Fatalf("Append(bad context) = %v, want invalid UTF-8 context error", err)
+	}
+
+	auth, err := tok.Authorizer(pub)
+	if err != nil {
+		t.Fatalf("Authorizer: %v", err)
+	}
+	auth.AddFact(Fact{Predicate{Name: "resource", IDs: []Term{String("a\xff")}}})
+	if _, err := auth.SerializePolicies(); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("SerializePolicies(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+
+	rawPolicies, err := proto.Marshal(&pb.AuthorizerPolicies{
+		Version: proto.Uint32(MaxSchemaVersion),
+		Symbols: []string{"a\xff"},
+	})
+	if err != nil {
+		t.Fatalf("marshal policies: %v", err)
+	}
+	auth2, err := tok.Authorizer(pub)
+	if err != nil {
+		t.Fatalf("Authorizer: %v", err)
+	}
+	if err := auth2.LoadPolicies(rawPolicies); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
+		t.Fatalf("LoadPolicies(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
 }

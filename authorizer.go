@@ -45,6 +45,7 @@ type authorizer struct {
 
 	checks   []Check
 	policies []Policy
+	rules    []datalog.Rule
 
 	dirty bool
 }
@@ -103,7 +104,9 @@ func (v *authorizer) AddFact(fact Fact) {
 }
 
 func (v *authorizer) AddRule(rule Rule) {
-	v.world.AddRule(rule.convert(v.symbols))
+	dlRule := rule.convert(v.symbols)
+	v.rules = append(v.rules, dlRule)
+	v.world.AddRule(dlRule)
 }
 
 func (v *authorizer) AddCheck(check Check) {
@@ -114,10 +117,20 @@ func (v *authorizer) AddPolicy(policy Policy) {
 	v.policies = append(v.policies, policy)
 }
 
-func (v *authorizer) Authorize() error {
+// load populates the world with the authorizer's rules and the token's
+// authority facts and rules, resetting any previously loaded rules so
+// repeated Authorize or Query calls do not duplicate rules.
+func (v *authorizer) load() error {
+	v.world.ResetRules()
+	for _, rule := range v.rules {
+		v.world.AddRule(rule)
+	}
+	if v.biscuit == nil || v.biscuit.authority == nil {
+		return nil
+	}
 	// if we load facts from the verifier before
 	// the token's fact and rules, we might get inconsistent symbols
-	// token ements should first be converted to builder elements
+	// token elements should first be converted to builder elements
 	// with the token's symbol table, then converted back
 	// with the verifier's symbol table
 	for _, fact := range *v.biscuit.authority.facts {
@@ -135,6 +148,13 @@ func (v *authorizer) Authorize() error {
 		}
 		v.world.AddRule(r.convert(v.symbols))
 	}
+	return nil
+}
+
+func (v *authorizer) Authorize() error {
+	if err := v.load(); err != nil {
+		return err
+	}
 
 	if err := v.world.Run(v.symbols); err != nil {
 		return err
@@ -147,8 +167,11 @@ func (v *authorizer) Authorize() error {
 		c := check.convert(v.symbols)
 		successful := false
 		for _, query := range c.Queries {
-			res := v.world.QueryRule(query, v.symbols)
-			if len(*res) != 0 {
+			res, err := v.world.QueryRuleWithError(query, v.symbols)
+			if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+				return err
+			}
+			if err == nil && len(*res) != 0 {
 				successful = true
 				break
 			}
@@ -170,8 +193,11 @@ func (v *authorizer) Authorize() error {
 
 		successful := false
 		for _, query := range c.Queries {
-			res := v.world.QueryRule(query, v.symbols)
-			if len(*res) != 0 {
+			res, err := v.world.QueryRuleWithError(query, v.symbols)
+			if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+				return err
+			}
+			if err == nil && len(*res) != 0 {
 				successful = true
 				break
 			}
@@ -191,8 +217,11 @@ func (v *authorizer) Authorize() error {
 			break
 		}
 		for _, query := range policy.Queries {
-			res := v.world.QueryRule(query.convert(v.symbols), v.symbols)
-			if len(*res) != 0 {
+			res, err := v.world.QueryRuleWithError(query.convert(v.symbols), v.symbols)
+			if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+				return err
+			}
+			if err == nil && len(*res) != 0 {
 				switch policy.Kind {
 				case PolicyKindAllow:
 					policyResult = nil
@@ -242,9 +271,11 @@ func (v *authorizer) Authorize() error {
 
 			successful := false
 			for _, query := range c.Queries {
-				res := block_world.QueryRule(query, v.symbols)
-
-				if len(*res) != 0 {
+				res, err := block_world.QueryRuleWithError(query, v.symbols)
+				if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+					return err
+				}
+				if err == nil && len(*res) != 0 {
 					successful = true
 					break
 				}
@@ -281,12 +312,18 @@ func (v *authorizer) Authorize() error {
 }
 
 func (v *authorizer) Query(rule Rule) (FactSet, error) {
+	if err := v.load(); err != nil {
+		return nil, err
+	}
 	if err := v.world.Run(v.symbols); err != nil {
 		return nil, err
 	}
 	v.dirty = true
 
-	facts := v.world.QueryRule(rule.convert(v.symbols), v.symbols)
+	facts, err := v.world.QueryRuleWithError(rule.convert(v.symbols), v.symbols)
+	if err != nil {
+		return nil, err
+	}
 
 	result := make([]Fact, 0, len(*facts))
 	for _, fact := range *facts {
@@ -319,6 +356,7 @@ func (v *authorizer) PrintWorld() string {
 func (v *authorizer) Reset() {
 	v.world = v.baseWorld.Clone()
 	v.symbols = v.baseSymbols.Clone()
+	v.rules = nil
 	v.checks = []Check{}
 	v.policies = []Policy{}
 	v.dirty = false
@@ -338,42 +376,61 @@ func (v *authorizer) LoadPolicies(authorizerPolicies []byte) error {
 	}
 }
 
+// loadPoliciesV2 adds the facts and the rules of the saved policies to those
+// of the authorizer, and puts their checks and their policies in place of
+// its own. The saved content has its own symbol table: each item is
+// translated to the table of the authorizer, which keeps the symbols of the
+// facts and rules that it already has.
 func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
-	policySymbolTable := datalog.SymbolTable(pbPolicies.Symbols)
-	v.symbols = v.baseSymbols.Clone()
-	v.symbols.Extend(&policySymbolTable)
+	if err := checkUTF8(pbPolicies.Symbols, ""); err != nil {
+		return fmt.Errorf("verifier: load policies v1: %w", err)
+	}
+	symbols := datalog.SymbolTable(pbPolicies.Symbols)
 
-	for _, pbFact := range pbPolicies.Facts {
-		fact, err := protoFactToTokenFactV2(pbFact)
+	facts := make([]Fact, len(pbPolicies.Facts))
+	for i, pbFact := range pbPolicies.Facts {
+		dlFact, err := protoFactToTokenFactV2(pbFact)
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert datalog fact: %w", err)
 		}
-		v.world.AddFact(*fact)
+		fact, err := fromDatalogFact(&symbols, *dlFact)
+		if err != nil {
+			return fmt.Errorf("verifier: load policies v1: failed to convert fact: %w", err)
+		}
+		facts[i] = *fact
 	}
 
-	for _, pbRule := range pbPolicies.Rules {
-		rule, err := protoRuleToTokenRuleV2(pbRule)
+	rules := make([]Rule, len(pbPolicies.Rules))
+	for i, pbRule := range pbPolicies.Rules {
+		dlRule, err := protoRuleToTokenRuleV2(pbRule)
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert datalog rule: %w", err)
 		}
-		v.world.AddRule(*rule)
+		rule, err := fromDatalogRule(&symbols, *dlRule)
+		if err != nil {
+			return fmt.Errorf("verifier: load policies v1: failed to convert rule: %w", err)
+		}
+		rules[i] = *rule
 	}
 
-	v.checks = make([]Check, len(pbPolicies.Checks))
+	checks := make([]Check, len(pbPolicies.Checks))
 	for i, pbCheck := range pbPolicies.Checks {
 		dlCheck, err := protoCheckToTokenCheckV2(pbCheck)
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert datalog check: %w", err)
 		}
-		check, err := fromDatalogCheck(v.symbols, *dlCheck)
+		check, err := fromDatalogCheck(&symbols, *dlCheck)
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert check: %w", err)
 		}
-		v.checks[i] = *check
+		checks[i] = *check
 	}
 
-	v.policies = make([]Policy, len(pbPolicies.Policies))
+	policies := make([]Policy, len(pbPolicies.Policies))
 	for i, pbPolicy := range pbPolicies.Policies {
+		if pbPolicy == nil || pbPolicy.Kind == nil {
+			return errors.New("verifier: load policies v1: missing policy kind")
+		}
 		policy := Policy{}
 		switch *pbPolicy.Kind {
 		case pb.Policy_Allow:
@@ -391,14 +448,23 @@ func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
 				return fmt.Errorf("verifier: load policies v1: failed to convert datalog policy rule: %w", err)
 			}
 
-			rule, err := fromDatalogRule(v.symbols, *dlRule)
+			rule, err := fromDatalogRule(&symbols, *dlRule)
 			if err != nil {
 				return fmt.Errorf("verifier: load policies v1: failed to convert policy rule: %w", err)
 			}
 			policy.Queries[j] = *rule
 		}
-		v.policies[i] = policy
+		policies[i] = policy
 	}
+
+	for _, fact := range facts {
+		v.AddFact(fact)
+	}
+	for _, rule := range rules {
+		v.AddRule(rule)
+	}
+	v.checks = checks
+	v.policies = policies
 
 	return nil
 }
@@ -407,6 +473,8 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 	if v.dirty {
 		return nil, errors.New("verifier: can't serialize after world has been run")
 	}
+
+	symbols := v.symbols.Clone()
 
 	protoFacts := make([]*pb.FactV2, len(*v.world.Facts()))
 	for i, fact := range *v.world.Facts() {
@@ -417,8 +485,8 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 		protoFacts[i] = protoFact
 	}
 
-	protoRules := make([]*pb.RuleV2, len(v.world.Rules()))
-	for i, rule := range v.world.Rules() {
+	protoRules := make([]*pb.RuleV2, len(v.rules))
+	for i, rule := range v.rules {
 		protoRule, err := tokenRuleToProtoRuleV2(rule)
 		if err != nil {
 			return nil, fmt.Errorf("verifier: failed to convert rule: %w", err)
@@ -428,7 +496,7 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 
 	protoChecks := make([]*pb.CheckV2, len(v.checks))
 	for i, check := range v.checks {
-		protoCheck, err := tokenCheckToProtoCheckV2(check.convert(v.symbols))
+		protoCheck, err := tokenCheckToProtoCheckV2(check.convert(symbols))
 		if err != nil {
 			return nil, fmt.Errorf("verifier: failed to convert check: %w", err)
 		}
@@ -451,7 +519,7 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 
 		protoPolicy.Queries = make([]*pb.RuleV2, len(policy.Queries))
 		for j, rule := range policy.Queries {
-			protoRule, err := tokenRuleToProtoRuleV2(rule.convert(v.symbols))
+			protoRule, err := tokenRuleToProtoRuleV2(rule.convert(symbols))
 			if err != nil {
 				return nil, fmt.Errorf("verifier: failed to convert policy rule: %w", err)
 			}
@@ -461,9 +529,13 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 		protoPolicies[i] = protoPolicy
 	}
 
+	if err := checkUTF8(*symbols, ""); err != nil {
+		return nil, fmt.Errorf("verifier: serialize policies: %w", err)
+	}
+
 	version := MaxSchemaVersion
 	return proto.Marshal(&pb.AuthorizerPolicies{
-		Symbols:  *v.symbols.Clone(),
+		Symbols:  *symbols,
 		Version:  proto.Uint32(version),
 		Facts:    protoFacts,
 		Rules:    protoRules,

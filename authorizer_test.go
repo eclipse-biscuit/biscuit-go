@@ -7,7 +7,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/stretchr/testify/require"
@@ -25,16 +28,109 @@ func TestAuthorizerAppliesOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A limit of one fact is reached by the single authority fact, so Authorize
-	// only fails if the option reached the authorizer's world.
+	// The limits apply when the rules generate facts: with a limit of one
+	// fact, the fact that this rule adds is one too many, so Authorize only
+	// fails if the option reached the authorizer's world.
 	v, err := b.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxFacts(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	v.AddRule(Rule{
+		Head: Predicate{Name: "can", IDs: []Term{Variable("op")}},
+		Body: []Predicate{{Name: "right", IDs: []Term{Variable("op")}}},
+	})
 	v.AddPolicy(DefaultAllowPolicy)
 	if err := v.Authorize(); !errors.Is(err, datalog.ErrWorldRunLimitMaxFacts) {
 		t.Fatalf("Authorize() = %v, want %v", err, datalog.ErrWorldRunLimitMaxFacts)
 	}
+}
+
+func TestAuthorizerTimeLimitAppliesToChecksPoliciesAndQuery(t *testing.T) {
+	publicRoot, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	expensiveJoin := Rule{
+		Head: Predicate{Name: "q"},
+		Body: []Predicate{
+			{Name: "a", IDs: []Term{Variable("x0")}},
+			{Name: "a", IDs: []Term{Variable("x1")}},
+			{Name: "a", IDs: []Term{Variable("x2")}},
+			{Name: "a", IDs: []Term{Variable("x3")}},
+			{Name: "none", IDs: []Term{Variable("x4")}},
+		},
+	}
+
+	addFacts := func(a Authorizer) {
+		for i := range 200 {
+			a.AddFact(Fact{Predicate{Name: "a", IDs: []Term{Integer(i)}}})
+		}
+	}
+
+	t.Run("block check timeout", func(t *testing.T) {
+		builder := NewBuilder(privateRoot)
+		if err := builder.AddAuthorityCheck(Check{Queries: []Rule{expensiveJoin}}); err != nil {
+			t.Fatalf("AddAuthorityCheck: %v", err)
+		}
+		tok, err := builder.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		a, err := tok.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxDuration(10*time.Millisecond)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		addFacts(a)
+		a.AddPolicy(DefaultAllowPolicy)
+		start := time.Now()
+		if err := a.Authorize(); !errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+			t.Fatalf("Authorize() = %v, want %v", err, datalog.ErrWorldRunLimitTimeout)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("Authorize() took %v, expected prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("deny policy timeout does not fall through to allow", func(t *testing.T) {
+		tok, err := NewBuilder(privateRoot).Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		a, err := tok.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxDuration(10*time.Millisecond)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		addFacts(a)
+		a.AddPolicy(Policy{Kind: PolicyKindDeny, Queries: []Rule{expensiveJoin}})
+		a.AddPolicy(DefaultAllowPolicy)
+		start := time.Now()
+		if err := a.Authorize(); !errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+			t.Fatalf("Authorize() = %v, want %v", err, datalog.ErrWorldRunLimitTimeout)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("Authorize() took %v, expected prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("query timeout", func(t *testing.T) {
+		tok, err := NewBuilder(privateRoot).Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		a, err := tok.Authorizer(publicRoot, WithWorldOptions(datalog.WithMaxDuration(10*time.Millisecond)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		addFacts(a)
+		start := time.Now()
+		if _, err := a.Query(expensiveJoin); !errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
+			t.Fatalf("Query() = %v, want %v", err, datalog.ErrWorldRunLimitTimeout)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("Query() took %v, expected prompt timeout", elapsed)
+		}
+	})
 }
 
 func TestVerifierDefaultPolicy(t *testing.T) {
@@ -191,4 +287,193 @@ func TestVerifierSerializeLoad(t *testing.T) {
 	require.Equal(t, v1.(*authorizer).world.Rules(), v2.(*authorizer).world.Rules())
 	require.Equal(t, v1.(*authorizer).checks, v2.(*authorizer).checks)
 	require.Equal(t, v1.(*authorizer).policies, v2.(*authorizer).policies)
+}
+
+// The saved policies have their own symbol table. LoadPolicies translates
+// them to the table of the authorizer: pre-existing facts keep their symbols,
+// and SerializePolicies does not mutate the authorizer's symbol table.
+func TestLoadPoliciesKeepsSymbols(t *testing.T) {
+	publicRoot, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	fact := func(name, value string) Fact {
+		return Fact{Predicate{Name: name, IDs: []Term{String(value)}}}
+	}
+	newAuth := func(name string) Authorizer {
+		t.Helper()
+		builder := NewBuilder(privateRoot)
+		if err := builder.AddAuthorityFact(fact(name, name+"_value")); err != nil {
+			t.Fatalf("AddAuthorityFact: %v", err)
+		}
+		tok, err := builder.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		a, err := tok.Authorizer(publicRoot)
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		return a
+	}
+
+	saver := newAuth("first")
+	saver.AddFact(fact("resource", "saved_file"))
+	saver.AddRule(Rule{
+		Head: Predicate{Name: "allowed_file", IDs: []Term{Variable("f")}},
+		Body: []Predicate{{Name: "resource", IDs: []Term{Variable("f")}}},
+	})
+	saver.AddCheck(Check{Queries: []Rule{{
+		Head: Predicate{Name: "q"},
+		Body: []Predicate{{Name: "allowed_file", IDs: []Term{String("saved_file")}}},
+	}}})
+	saver.AddPolicy(Policy{Kind: PolicyKindAllow, Queries: []Rule{{
+		Head: Predicate{Name: "allow"},
+		Body: []Predicate{{Name: "policy_only_fact", IDs: []Term{String("policy_only_value")}}},
+	}}})
+	saver.AddPolicy(DefaultAllowPolicy)
+
+	symsBefore := slices.Clone(*saver.(*authorizer).symbols)
+	saved, err := saver.SerializePolicies()
+	if err != nil {
+		t.Fatalf("SerializePolicies: %v", err)
+	}
+	if !slices.Equal(symsBefore, *saver.(*authorizer).symbols) {
+		t.Fatalf("SerializePolicies mutated authorizer symbol table: got %v, want %v", *saver.(*authorizer).symbols, symsBefore)
+	}
+
+	loader := newAuth("second")
+	loader.AddFact(fact("before", "load"))
+	if err := loader.LoadPolicies(saved); err != nil {
+		t.Fatalf("LoadPolicies: %v", err)
+	}
+	if err := loader.Authorize(); err != nil {
+		t.Fatalf("Authorize after LoadPolicies: %v", err)
+	}
+
+	world := loader.PrintWorld()
+	for _, want := range []string{
+		`before("load")`,
+		`second("second_value")`,
+		`resource("saved_file")`,
+		`allowed_file("saved_file")`,
+	} {
+		if !strings.Contains(world, want) {
+			t.Fatalf("PrintWorld missing %s:\n%s", want, world)
+		}
+	}
+}
+
+// Query runs on the same authority content as Authorize: it sees authority
+// facts and rules before Authorize is called, and authority rules still apply
+// to facts added after Authorize.
+func TestAuthorizerQueryLoadsToken(t *testing.T) {
+	publicRoot, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	builder := NewBuilder(privateRoot)
+	if err := builder.AddAuthorityFact(Fact{Predicate{Name: "resource", IDs: []Term{String("file1")}}}); err != nil {
+		t.Fatalf("AddAuthorityFact: %v", err)
+	}
+	if err := builder.AddAuthorityRule(Rule{
+		Head: Predicate{Name: "right", IDs: []Term{Variable("f")}},
+		Body: []Predicate{{Name: "resource", IDs: []Term{Variable("f")}}},
+	}); err != nil {
+		t.Fatalf("AddAuthorityRule: %v", err)
+	}
+	tok, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	queryRights := func(a Authorizer) []string {
+		t.Helper()
+		facts, err := a.Query(Rule{
+			Head: Predicate{Name: "query", IDs: []Term{Variable("f")}},
+			Body: []Predicate{{Name: "right", IDs: []Term{Variable("f")}}},
+		})
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		res := make([]string, 0, len(facts))
+		for _, f := range facts {
+			for _, id := range f.IDs {
+				res = append(res, id.String())
+			}
+		}
+		slices.Sort(res)
+		return res
+	}
+
+	a, err := tok.Authorizer(publicRoot)
+	if err != nil {
+		t.Fatalf("Authorizer: %v", err)
+	}
+	if got, want := queryRights(a), []string{`"file1"`}; !slices.Equal(got, want) {
+		t.Fatalf("Query before Authorize = %v, want %v", got, want)
+	}
+
+	a.AddPolicy(DefaultAllowPolicy)
+	if err := a.Authorize(); err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	a.AddFact(Fact{Predicate{Name: "resource", IDs: []Term{String("file2")}}})
+	if got, want := queryRights(a), []string{`"file1"`, `"file2"`}; !slices.Equal(got, want) {
+		t.Fatalf("Query after Authorize = %v, want %v", got, want)
+	}
+}
+
+// Reusing an authorizer across Authorize/Query/Reset calls does not duplicate
+// rules in the world.
+func TestAuthorizerReuseNoDuplicateRules(t *testing.T) {
+	publicRoot, privateRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	rule := func(head, body string) Rule {
+		return Rule{
+			Head: Predicate{Name: head, IDs: []Term{Variable("x")}},
+			Body: []Predicate{{Name: body, IDs: []Term{Variable("x")}}},
+		}
+	}
+	builder := NewBuilder(privateRoot)
+	if err := builder.AddAuthorityFact(Fact{Predicate{Name: "value", IDs: []Term{Integer(1)}}}); err != nil {
+		t.Fatalf("AddAuthorityFact: %v", err)
+	}
+	if err := builder.AddAuthorityRule(rule("token_rule", "value")); err != nil {
+		t.Fatalf("AddAuthorityRule: %v", err)
+	}
+	tok, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	a, err := tok.Authorizer(publicRoot)
+	if err != nil {
+		t.Fatalf("Authorizer: %v", err)
+	}
+	a.AddRule(rule("first_run", "value"))
+	if _, err := a.Query(Rule{Head: Predicate{Name: "q"}, Body: []Predicate{{Name: "first_run", IDs: []Term{Variable("x")}}}}); err != nil {
+		t.Fatalf("first Query: %v", err)
+	}
+	if got := len(a.(*authorizer).world.Rules()); got != 2 {
+		t.Fatalf("rules after first Query = %d, want 2", got)
+	}
+
+	a.AddPolicy(DefaultAllowPolicy)
+	if err := a.Authorize(); err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+
+	a.Reset()
+	a.AddRule(rule("second_run", "value"))
+	if _, err := a.Query(Rule{Head: Predicate{Name: "q"}, Body: []Predicate{{Name: "second_run", IDs: []Term{Variable("x")}}}}); err != nil {
+		t.Fatalf("Query after Reset: %v", err)
+	}
+	if got := len(a.(*authorizer).world.Rules()); got != 2 {
+		t.Fatalf("rules after Reset + Query = %d, want 2 (first_run must not persist)", got)
+	}
 }

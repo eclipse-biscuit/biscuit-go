@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
+	"slices"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
@@ -129,14 +130,21 @@ func (b *builderOptions) Build() (*Biscuit, error) {
 	if v := b.rootKeyID; v != nil {
 		opts = append(opts, WithRootKeyID(*v))
 	}
+	// Build does not change the builder, and the token does not share its
+	// content: Build can be called again, also after an error or after
+	// more content is added.
+	symbols := b.symbols.Clone()
+	facts := slices.Clone(*b.facts)
+	rules := slices.Clone(b.rules)
+	checks := slices.Clone(b.checks)
 	return newBiscuit(
 		b.rootKey,
-		b.symbols,
+		symbols,
 		&Block{
-			symbols: b.symbols.SplitOff(b.symbolsStart),
-			facts:   b.facts,
-			rules:   b.rules,
-			checks:  b.checks,
+			symbols: symbols.SplitOff(b.symbolsStart),
+			facts:   &facts,
+			rules:   rules,
+			checks:  checks,
 			context: b.context,
 			version: MaxSchemaVersion,
 		},
@@ -204,12 +212,33 @@ func (u *Unmarshaler) Unmarshal(serialized []byte) (*Biscuit, error) {
 		symbols.Extend(blocks[i].symbols)
 	}
 
+	if err := checkProofFormat(container.Proof); err != nil {
+		return nil, err
+	}
+
 	return &Biscuit{
 		authority: authority,
 		symbols:   symbols,
 		blocks:    blocks,
 		container: container,
 	}, nil
+}
+
+func checkProofFormat(proof *pb.Proof) error {
+	switch p := proof.GetContent().(type) {
+	case *pb.Proof_NextSecret:
+		if len(p.NextSecret) != ed25519.SeedSize {
+			return ErrInvalidKeySize
+		}
+		return nil
+	case *pb.Proof_FinalSignature:
+		if len(p.FinalSignature) != ed25519.SignatureSize {
+			return ErrInvalidSignatureSize
+		}
+		return nil
+	default:
+		return errors.New("biscuit: cannot find proof")
+	}
 }
 
 type BlockBuilder interface {
@@ -235,7 +264,7 @@ var _ BlockBuilder = (*blockBuilder)(nil)
 func NewBlockBuilder(baseSymbols *datalog.SymbolTable) BlockBuilder {
 	return &blockBuilder{
 		symbolsStart: baseSymbols.Len(),
-		symbols:      baseSymbols,
+		symbols:      baseSymbols.Clone(),
 		facts:        new(datalog.FactSet),
 	}
 }
@@ -291,7 +320,9 @@ func (b *blockBuilder) SetContext(context string) {
 }
 
 func (b *blockBuilder) Build() *Block {
-	b.symbols = b.symbols.SplitOff(b.symbolsStart)
+	// Build does not change the builder: it can be called again, also
+	// after Append returned an error.
+	symbols := b.symbols.Clone().SplitOff(b.symbolsStart)
 
 	facts := make(datalog.FactSet, len(*b.facts))
 	copy(facts, *b.facts)
@@ -303,7 +334,7 @@ func (b *blockBuilder) Build() *Block {
 	copy(checks, b.checks)
 
 	return &Block{
-		symbols: b.symbols.Clone(),
+		symbols: symbols,
 		facts:   &facts,
 		rules:   rules,
 		checks:  checks,

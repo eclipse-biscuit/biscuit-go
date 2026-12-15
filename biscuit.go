@@ -221,6 +221,7 @@ func (b *Biscuit) Append(rng io.Reader, block *Block) (*Biscuit, error) {
 
 	// clone container and append new marshalled block and public key
 	container := &pb.Biscuit{
+		RootKeyId: b.container.RootKeyId,
 		Authority: b.container.Authority,
 		Blocks:    append([]*pb.SignedBlock{}, b.container.Blocks...),
 		Proof:     proof,
@@ -285,6 +286,7 @@ func (b *Biscuit) Seal(rng io.Reader) (*Biscuit, error) {
 
 	// clone container and append new marshalled block and public key
 	container := &pb.Biscuit{
+		RootKeyId: b.container.RootKeyId,
 		Authority: b.container.Authority,
 		Blocks:    append([]*pb.SignedBlock{}, b.container.Blocks...),
 		Proof:     proof,
@@ -337,6 +339,9 @@ func WithRootPublicKeys(keysByID map[uint32]ed25519.PublicKey, defaultKey *ed255
 
 func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption) (Authorizer, error) {
 	currentKey := root
+	if len(currentKey) != ed25519.PublicKeySize {
+		return nil, ErrInvalidKeySize
+	}
 
 	// for now we only support Ed25519
 	if *b.container.Authority.NextKey.Algorithm != pb.PublicKey_Ed25519 {
@@ -346,10 +351,12 @@ func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption
 	algorithm := make([]byte, 4)
 	binary.LittleEndian.PutUint32(algorithm[0:], uint32(b.container.Authority.NextKey.Algorithm.Number()))
 
-	toVerify := append(b.container.Authority.Block[:], algorithm...)
-	toVerify = append(toVerify, b.container.Authority.NextKey.Key[:]...)
+	toVerify := make([]byte, 0, len(b.container.Authority.Block)+len(algorithm)+len(b.container.Authority.NextKey.Key))
+	toVerify = append(toVerify, b.container.Authority.Block...)
+	toVerify = append(toVerify, algorithm...)
+	toVerify = append(toVerify, b.container.Authority.NextKey.Key...)
 
-	if ok := ed25519.Verify(currentKey, toVerify, b.container.Authority.Signature); !ok {
+	if ok := verifyEd25519(currentKey, toVerify, b.container.Authority.Signature); !ok {
 		return nil, ErrInvalidSignature
 	}
 
@@ -365,10 +372,12 @@ func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption
 
 		algorithm := make([]byte, 4)
 		binary.LittleEndian.PutUint32(algorithm[0:], uint32(block.NextKey.Algorithm.Number()))
-		toVerify := append(block.Block[:], algorithm...)
-		toVerify = append(toVerify, block.NextKey.Key[:]...)
+		toVerify := make([]byte, 0, len(block.Block)+len(algorithm)+len(block.NextKey.Key))
+		toVerify = append(toVerify, block.Block...)
+		toVerify = append(toVerify, algorithm...)
+		toVerify = append(toVerify, block.NextKey.Key...)
 
-		if ok := ed25519.Verify(currentKey, toVerify, block.Signature); !ok {
+		if ok := verifyEd25519(currentKey, toVerify, block.Signature); !ok {
 			return nil, ErrInvalidSignature
 		}
 
@@ -382,8 +391,8 @@ func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption
 	case b.container.Proof.GetNextSecret() != nil:
 		{
 			privateKey := b.container.Proof.GetNextSecret()
-			if privateKey == nil {
-				return nil, errors.New("biscuit: sealed token verification not implemented")
+			if len(privateKey) != ed25519.SeedSize {
+				return nil, ErrInvalidKeySize
 			}
 
 			publicKey := ed25519.NewKeyFromSeed(privateKey).Public()
@@ -403,11 +412,13 @@ func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption
 
 			algorithm := make([]byte, 4)
 			binary.LittleEndian.PutUint32(algorithm[0:], uint32(lastBlock.NextKey.Algorithm.Number()))
-			toVerify := append(lastBlock.Block[:], algorithm...)
-			toVerify = append(toVerify, lastBlock.NextKey.Key[:]...)
-			toVerify = append(toVerify, lastBlock.Signature[:]...)
+			toVerify := make([]byte, 0, len(lastBlock.Block)+len(algorithm)+len(lastBlock.NextKey.Key)+len(lastBlock.Signature))
+			toVerify = append(toVerify, lastBlock.Block...)
+			toVerify = append(toVerify, algorithm...)
+			toVerify = append(toVerify, lastBlock.NextKey.Key...)
+			toVerify = append(toVerify, lastBlock.Signature...)
 
-			if ok := ed25519.Verify(currentKey, toVerify, signature); !ok {
+			if ok := verifyEd25519(currentKey, toVerify, signature); !ok {
 				return nil, errors.New("biscuit: invalid last signature")
 			}
 		}
@@ -416,6 +427,66 @@ func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption
 	}
 
 	return NewVerifier(b, opts...)
+}
+
+// verifyEd25519 rejects what crypto/ed25519 rejects and also a public key or a
+// signature point R of small order, as biscuit-rust does (verify_strict of
+// ed25519-dalek). A point of small order needs no secret: every message has
+// a signature that verifies under a public key of small order.
+func verifyEd25519(publicKey ed25519.PublicKey, payload, signature []byte) bool {
+	if len(publicKey) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
+		return false
+	}
+	if ed25519SmallOrder(publicKey) || ed25519SmallOrder(signature[:32]) {
+		return false
+	}
+	return ed25519.Verify(publicKey, payload, signature)
+}
+
+// ed25519SmallOrderY are the encodings of the y coordinate of the eight
+// points of the curve whose order is 1, 2, 4 or 8, the last two being the
+// encodings of 0 and 1 that are not reduced: crypto/ed25519 and
+// ed25519-dalek both accept them.
+var ed25519SmallOrderY = [...][32]byte{
+	{},     // 0, order 4
+	{0x01}, // 1, order 1
+	{ // order 8
+		0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+		0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
+	},
+	{ // order 8
+		0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+		0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
+	},
+	{ // p-1, order 2
+		0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+	{ // p, which is 0
+		0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+	{ // p+1, which is 1
+		0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+}
+
+// ed25519SmallOrder reports whether the 32 bytes encode a point of small
+// order. The top bit is the sign of x and does not change the order.
+func ed25519SmallOrder(point []byte) bool {
+	if len(point) != 32 {
+		return false
+	}
+	var y [32]byte
+	copy(y[:], point)
+	y[31] &= 0x7f
+	for i := range ed25519SmallOrderY {
+		if y == ed25519SmallOrderY[i] {
+			return true
+		}
+	}
+	return false
 }
 
 // AuthorizerFor selects from the supplied source a root public key to use to verify the signatures
