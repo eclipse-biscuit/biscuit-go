@@ -1,3 +1,10 @@
+# `v2.2.3`
+
+- Observe the datalog run deadline inside rules (#195) (Johann Queuniet)
+- Fix parser grammar bugs, input validation, and add corpus tests (#202) (Antonio Ojea)
+- Fix v3.0 conformance, runtime limits, proof/key validation, and authorizer bugs (#203) (Antonio Ojea)
+- Linting, Go modernization, and CI improvements (#196, #197, #198, #199, #204) (Johann Queuniet, Clément Delafargue)
+
 # `v2.2.2`
 
 - Fix `Biscuit.Authorizer` silently dropping the options passed to it (#192) (Antonio Ojea)
