@@ -1,3 +1,9 @@
+# Unreleased
+
+## Breaking changes
+
+- Update protobuf schema to Biscuit spec v3.3 (`b3d3fe2`), removing the `V2` suffix from `pb` message and field names (`FactV2` -> `Fact`, `RuleV2` -> `Rule`, `CheckV2` -> `Check`, `PredicateV2` -> `Predicate`, `ExpressionV2` -> `Expression`, `TermV2` -> `Term`, `Block.{Facts,Rules,Checks}V2` -> `Block.{Facts,Rules,Checks}`, and `File_biscuit_proto` -> `File_schema_proto`). Wire format and root `biscuit` package API are unchanged (#206) (Antonio Ojea)
+
 # `v2.2.3`
 
 - Observe the datalog run deadline inside rules (#195) (Johann Queuniet)
