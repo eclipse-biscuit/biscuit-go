@@ -1,3 +1,3 @@
 package pb
 
-//go:generate ../build/protoc/bin/protoc --plugin=../build/bin/protoc-gen-go --go_out=. --proto_path ../build/protoc/include --proto_path . biscuit.proto
+//go:generate protoc --go_out=. --go_opt=paths=source_relative --go_opt=Mschema.proto=github.com/eclipse-biscuit/biscuit-go/v2/pb schema.proto

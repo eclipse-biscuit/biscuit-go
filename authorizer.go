@@ -476,7 +476,7 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 
 	symbols := v.symbols.Clone()
 
-	protoFacts := make([]*pb.FactV2, len(*v.world.Facts()))
+	protoFacts := make([]*pb.Fact, len(*v.world.Facts()))
 	for i, fact := range *v.world.Facts() {
 		protoFact, err := tokenFactToProtoFactV2(fact)
 		if err != nil {
@@ -485,7 +485,7 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 		protoFacts[i] = protoFact
 	}
 
-	protoRules := make([]*pb.RuleV2, len(v.rules))
+	protoRules := make([]*pb.Rule, len(v.rules))
 	for i, rule := range v.rules {
 		protoRule, err := tokenRuleToProtoRuleV2(rule)
 		if err != nil {
@@ -494,7 +494,7 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 		protoRules[i] = protoRule
 	}
 
-	protoChecks := make([]*pb.CheckV2, len(v.checks))
+	protoChecks := make([]*pb.Check, len(v.checks))
 	for i, check := range v.checks {
 		protoCheck, err := tokenCheckToProtoCheckV2(check.convert(symbols))
 		if err != nil {
@@ -517,7 +517,7 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 			return nil, fmt.Errorf("verifier: unsupported policy kind %v", policy.Kind)
 		}
 
-		protoPolicy.Queries = make([]*pb.RuleV2, len(policy.Queries))
+		protoPolicy.Queries = make([]*pb.Rule, len(policy.Queries))
 		for j, rule := range policy.Queries {
 			protoRule, err := tokenRuleToProtoRuleV2(rule.convert(symbols))
 			if err != nil {
