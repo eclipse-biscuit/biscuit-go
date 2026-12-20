@@ -9,7 +9,7 @@ cd "${ROOT}"
 
 BIN_DIR="${ROOT}/build/bin"
 mkdir -p "${BIN_DIR}"
-if ! command -v protoc-gen-go >/dev/null 2>&1; then
+if [ ! -x "${BIN_DIR}/protoc-gen-go" ]; then
     GOBIN="${BIN_DIR}" go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.5
 fi
 
