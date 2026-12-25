@@ -68,6 +68,19 @@ func (p *Parameter) Parse(lex *lexer.PeekingLexer) error {
 	return nil
 }
 
+// StringLiteral unescapes a quoted Datalog string token (\", \\, \n).
+type StringLiteral string
+
+func (s *StringLiteral) Capture(values []string) error {
+	if len(values) != 1 || len(values[0]) < 2 {
+		return errors.New("parser: invalid string values")
+	}
+	*s = StringLiteral(stringUnescaper.Replace(values[0][1 : len(values[0])-1]))
+	return nil
+}
+
+var stringUnescaper = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, "\n")
+
 type Bool bool
 
 func (b *Bool) Capture(values []string) error {
@@ -293,14 +306,14 @@ type Deny struct {
 }
 
 type Term struct {
-	Parameter *Parameter  `@@`
-	Variable  *Variable   `| @Variable`
-	Bytes     *HexString  `| @@`
-	String    *string     `| @String`
-	Date      *string     `| @DateTime`
-	Integer   *int64      `| @Int`
-	Bool      *Bool       `| @Bool`
-	Set       *SetLiteral `| @@`
+	Parameter *Parameter     `@@`
+	Variable  *Variable      `| @Variable`
+	Bytes     *HexString     `| @@`
+	String    *StringLiteral `| @String`
+	Date      *string        `| @DateTime`
+	Integer   *int64         `| @Int`
+	Bool      *Bool          `| @Bool`
+	Set       *SetLiteral    `| @@`
 }
 
 // SetLiteral parses `{,}` (empty set) or `{a, b}` (non-empty set).
@@ -343,7 +356,7 @@ const (
 var operatorMap = map[string]Operator{
 	"+": OpAdd,
 	"-": OpSub, "*": OpMul, "/": OpDiv, "&&": OpAnd, "||": OpOr, "<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
-	"==": OpEqual, "===": OpEqual, "!": OpNegate, "contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength}
+	"==": OpEqual, "===": OpEqual, "contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength}
 
 func (o *Operator) Capture(s []string) error {
 	*o = operatorMap[s[0]]
@@ -401,8 +414,8 @@ type OpExpr5 struct {
 }
 
 type Expr5 struct {
-	Operator *Operator `@("!")?`
-	Expr6    *Expr6    `@@`
+	Negated *Expr3 `"!" @@`
+	Expr6   *Expr6 `| @@`
 }
 
 type Expr6 struct {
@@ -507,13 +520,14 @@ func (e *Expr5) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *Expr5) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if err := e.Expr6.toExpr(expr, parameters); err != nil {
-		return err
-	}
-	if e.Operator != nil {
+	if e.Negated != nil {
+		if err := e.Negated.toExpr(expr, parameters); err != nil {
+			return err
+		}
 		*expr = append(*expr, biscuit.UnaryNegate)
+		return nil
 	}
-	return nil
+	return e.Expr6.toExpr(expr, parameters)
 }
 
 func (e *Expr6) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
@@ -728,7 +742,7 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 	case a.Integer != nil:
 		biscuitTerm = biscuit.Integer(*a.Integer)
 	case a.String != nil:
-		biscuitTerm = biscuit.String(*a.String)
+		biscuitTerm = biscuit.String(string(*a.String))
 	case a.Variable != nil:
 		biscuitTerm = biscuit.Variable(*a.Variable)
 	case a.Date != nil:

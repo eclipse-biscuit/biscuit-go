@@ -38,7 +38,8 @@ var BiscuitLexerRules = []lexer.SimpleRule{
 	{Name: "And", Pattern: `&&`},
 	{Name: "Operator", Pattern: `===|==|>=|<=|>|<|\+|-|\*`},
 	{Name: "Comment", Pattern: `//[^\n]*`},
-	{Name: "String", Pattern: `\"[^\"]*\"`},
+	{Name: "String", Pattern: `"(\\["\\n]|[^"\\])*"`},
+	{Name: "InvalidString", Pattern: `"(\\.|[^"\\])*"`},
 	{Name: "Variable", Pattern: `\$[a-zA-Z0-9_:]+`},
 	{Name: "DateTime", Pattern: `\d\d\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|([-+]\d\d:\d\d))?`},
 	{Name: "Int", Pattern: `[0-9]+`},
@@ -61,12 +62,16 @@ var DefaultParserOptions = []participle.Option{
 	participle.UseLookahead(1),
 	participle.Elide("Whitespace", "EOL"),
 	participle.Map(normalizeKeyword, "Keyword"),
-	participle.Unquote("String"),
+	participle.Map(refuseInvalidString, "InvalidString"),
 }
 
 func normalizeKeyword(token lexer.Token) (lexer.Token, error) {
 	token.Value = strings.Join(strings.Fields(token.Value), " ")
 	return token, nil
+}
+
+func refuseInvalidString(token lexer.Token) (lexer.Token, error) {
+	return token, participle.Errorf(token.Pos, `invalid escape in the string %s: only \", \\ and \n are valid`, token.Value)
 }
 
 type Parser interface {

@@ -3,7 +3,10 @@
 
 package datalog
 
-import "iter"
+import (
+	"fmt"
+	"iter"
+)
 
 // Three-layer Datalog evaluator:
 //
@@ -73,7 +76,11 @@ func (e *evaluator) evalExpressions(vars MatchedVariables) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if !res.Equal(Bool(true)) {
+		b, ok := res.(Bool)
+		if !ok {
+			return false, fmt.Errorf("%w: got type %d", ErrNotBool, res.Type())
+		}
+		if !b {
 			return false, nil
 		}
 	}

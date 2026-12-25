@@ -197,3 +197,55 @@ func TestParsePreEpochDatesAndSetDedup(t *testing.T) {
 		t.Fatal("termsEqual({1,1}, {1}) = false, want true")
 	}
 }
+
+func TestStringEscapesAndNegationPrecedence(t *testing.T) {
+	p := New()
+	escapeTests := []struct {
+		src     string
+		want    string
+		wantErr bool
+	}{
+		{src: `f("a\"b")`, want: `a"b`},
+		{src: `f("a\\b")`, want: `a\b`},
+		{src: `f("a\nb")`, want: "a\nb"},
+		{src: `f("a\tb")`, wantErr: true},
+		{src: `f("\x41")`, wantErr: true},
+	}
+	for _, tc := range escapeTests {
+		got, err := p.Fact(tc.src, nil)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("Fact(%q) succeeded, want error", tc.src)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("Fact(%q) err = %v", tc.src, err)
+		}
+		if got.IDs[0] != biscuit.String(tc.want) {
+			t.Fatalf("Fact(%q) = %q, want %q", tc.src, got.IDs[0], tc.want)
+		}
+	}
+
+	// !a + b is !(a + b); !a === b is (!a) === b.
+	c1, err := p.Check(`check if !1 + 2 === 3`, nil)
+	if err != nil {
+		t.Fatalf("Check(!1 + 2 === 3): %v", err)
+	}
+	want1 := biscuit.Expression{
+		biscuit.Value{Term: biscuit.Integer(1)},
+		biscuit.Value{Term: biscuit.Integer(2)},
+		biscuit.BinaryAdd,
+		biscuit.UnaryNegate,
+		biscuit.Value{Term: biscuit.Integer(3)},
+		biscuit.BinaryEqual,
+	}
+	if len(c1.Queries[0].Expressions[0]) != len(want1) {
+		t.Fatalf("!1 + 2 === 3 ops = %v, want %v", c1.Queries[0].Expressions[0], want1)
+	}
+	for i := range want1 {
+		if c1.Queries[0].Expressions[0][i] != want1[i] {
+			t.Fatalf("op[%d] = %v, want %v", i, c1.Queries[0].Expressions[0][i], want1[i])
+		}
+	}
+}

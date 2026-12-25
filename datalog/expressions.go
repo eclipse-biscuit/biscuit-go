@@ -20,6 +20,7 @@ const maxStackSize = 1000
 var (
 	ErrExprDivByZero = errors.New("datalog: Div by zero")
 	ErrInt64Overflow = errors.New("datalog: expression overflowed int64")
+	ErrNotBool       = errors.New("datalog: expression did not evaluate to a boolean")
 )
 
 type Expression []Op
@@ -277,7 +278,7 @@ func (op BinaryOp) Print(left, right string) string {
 	case BinaryGreaterOrEqual:
 		out = fmt.Sprintf("%s >= %s", left, right)
 	case BinaryEqual:
-		out = fmt.Sprintf("%s == %s", left, right)
+		out = fmt.Sprintf("%s === %s", left, right)
 	case BinaryContains:
 		out = fmt.Sprintf("%s.contains(%s)", left, right)
 	case BinaryPrefix:
@@ -657,7 +658,7 @@ func (Regex) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 	}
 	re, err := regexp.Compile(rs)
 	if err != nil {
-		return nil, fmt.Errorf("datalog: invalid regex: %q: %v", right, err)
+		return Bool(false), nil
 	}
 	return Bool(re.Match([]byte(ls))), nil
 }

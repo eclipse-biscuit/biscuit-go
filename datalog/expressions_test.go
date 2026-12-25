@@ -744,10 +744,10 @@ func TestBinaryRegex(t *testing.T) {
 			expectedErr: true,
 		},
 		{
-			desc:        "invalid regexp",
-			left:        syms.Insert("abc"),
-			right:       syms.Insert("[abc"),
-			expectedErr: true,
+			desc:  "invalid regexp",
+			left:  syms.Insert("abc"),
+			right: syms.Insert("[abc"),
+			res:   false,
 		},
 	}
 
