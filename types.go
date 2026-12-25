@@ -16,7 +16,7 @@ import (
 
 const (
 	MinSchemaVersion          uint32 = 3
-	MaxSchemaVersion          uint32 = 3
+	MaxSchemaVersion          uint32 = 6
 	minThirdPartyBlockVersion uint32 = 5
 )
 

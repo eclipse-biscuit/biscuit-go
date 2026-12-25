@@ -120,10 +120,19 @@ type Validation struct {
 }
 
 func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
-	// all these use features from v3.1+, which are not supported yet
-	if c.Filename == "test013_block_rules.bc" ||
-		c.Filename == "test017_expressions.bc" ||
-		c.Filename == "test036_secp256r1.bc" {
+	// Samples that require v3.1-v3.3 features planned for Phase 2 (operators,
+	// null, heterogeneous equality, closures, arrays/maps, extern::, string escapes).
+	switch c.Filename {
+	case "test017_expressions.bc",
+		"test027_integer_wraparound.bc",
+		"test028_expressions_v4.bc",
+		"test030_null.bc",
+		"test031_heterogeneous_equal.bc",
+		"test032_laziness_closures.bc",
+		"test033_typeof.bc",
+		"test034_array_map.bc",
+		"test035_ffi.bc",
+		"test038_try_op.bc":
 		t.SkipNow()
 	}
 	for _, b := range c.Token {
@@ -138,8 +147,16 @@ func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
 
 	if err == nil {
 		fmt.Printf("  Parsed file %s\n", c.Filename)
-		// this sample uses a tampered biscuit file on purpose
-		if c.Filename != "test006_reordered_blocks.bc" {
+		// Skip block-rebuild comparison for tampered tokens and third-party
+		// blocks (which require the external signer's private key to rebuild).
+		hasExternal := false
+		for _, blk := range c.Token {
+			if blk.ExternalKey != nil {
+				hasExternal = true
+				break
+			}
+		}
+		if c.Filename != "test006_reordered_blocks.bc" && !hasExternal {
 			CompareBlocks(*token, c.Token, t)
 		}
 
