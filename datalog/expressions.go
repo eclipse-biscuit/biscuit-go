@@ -180,16 +180,27 @@ func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term
 		if _, exists := values[param]; exists {
 			return nil, ErrShadowedVariable
 		}
-		set, ok := left.term.(Set)
-		if !ok {
-			return nil, fmt.Errorf("datalog: All/Any requires Set left, got %T", left.term)
+		var elems []Term
+		switch col := left.term.(type) {
+		case Set:
+			elems = col
+		case Array:
+			elems = col
+		case Map:
+			entries := NewMap(col...)
+			elems = make([]Term, len(entries))
+			for i, e := range entries {
+				elems[i] = Array{e.Key, e.Value}
+			}
+		default:
+			return nil, fmt.Errorf("datalog: All/Any requires Set, Array, or Map left, got %T", left.term)
 		}
 		isAll := op.BinaryOpFunc.Type() == BinaryAll
 		child := make(map[Variable]*Term, len(values)+1)
 		for k, v := range values {
 			child[k] = v
 		}
-		for _, elt := range set {
+		for _, elt := range elems {
 			e := elt
 			child[param] = &e
 			res, err := right.closure.Ops.evaluate(child, symbols, budget)
@@ -409,6 +420,10 @@ func (Length) Eval(value Term, symbols *SymbolTable) (Term, error) {
 		out = Integer(len(value.(Bytes)))
 	case TermTypeSet:
 		out = Integer(len(NewSet(value.(Set)...)))
+	case TermTypeArray:
+		out = Integer(len(value.(Array)))
+	case TermTypeMap:
+		out = Integer(len(NewMap(value.(Map)...)))
 	default:
 		return nil, fmt.Errorf("datalog: unexpected Length value type: %d", value.Type())
 	}
@@ -438,6 +453,10 @@ func (TypeOf) Eval(value Term, symbols *SymbolTable) (Term, error) {
 		return symbols.Insert("set"), nil
 	case TermTypeNull:
 		return symbols.Insert("null"), nil
+	case TermTypeArray:
+		return symbols.Insert("array"), nil
+	case TermTypeMap:
+		return symbols.Insert("map"), nil
 	default:
 		return nil, fmt.Errorf("datalog: unexpected TypeOf value type: %d", value.Type())
 	}
@@ -509,6 +528,8 @@ func (op BinaryOp) Print(left, right string) string {
 		out = fmt.Sprintf("%s.any(%s)", left, right)
 	case BinaryTryOr:
 		out = fmt.Sprintf("%s.try_or(%s)", left, right)
+	case BinaryGet:
+		out = fmt.Sprintf("%s.get(%s)", left, right)
 	default:
 		out = fmt.Sprintf("unknown(%s, %s)", left, right)
 	}
@@ -551,6 +572,7 @@ const (
 	BinaryAll
 	BinaryAny
 	BinaryTryOr
+	BinaryGet
 )
 
 // LessThan returns true when left is less than right.
@@ -678,6 +700,8 @@ func (Equal) Eval(left Term, right Term, _ *SymbolTable) (Term, error) {
 	case TermTypeBool:
 	case TermTypeSet:
 	case TermTypeNull:
+	case TermTypeArray:
+	case TermTypeMap:
 
 	default:
 		return nil, fmt.Errorf("datalog: unexpected Equal value type: %d", left.Type())
@@ -698,13 +722,13 @@ func (Contains) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) 
 	if left == nil || right == nil {
 		return nil, errors.New("datalog: Contains requires non-nil operands")
 	}
-	sleft, ok := left.(String)
-	if ok {
+	switch l := left.(type) {
+	case String:
 		sright, ok := right.(String)
 		if !ok {
 			return nil, fmt.Errorf("datalog: Contains requires right value to be a String, got %T", right)
 		}
-		ls, err := lookupString(symbols, sleft)
+		ls, err := lookupString(symbols, l)
 		if err != nil {
 			return nil, err
 		}
@@ -713,48 +737,28 @@ func (Contains) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) 
 			return nil, err
 		}
 		return Bool(strings.Contains(ls, rs)), nil
-	}
-
-	switch right.Type() {
-	case TermTypeInteger:
-	case TermTypeBytes:
-	case TermTypeString:
-	case TermTypeDate:
-	case TermTypeBool:
-	case TermTypeSet:
-	case TermTypeNull:
-
-	default:
-		return nil, fmt.Errorf("datalog: unexpected Contains right value type: %d", right.Type())
-	}
-
-	set, ok := left.(Set)
-	if !ok {
-		return nil, errors.New("datalog: Contains left value must be a Set")
-	}
-
-	rhsset, ok := right.(Set)
-
-	if ok {
-		for _, rhselt := range rhsset {
-			rhsinlhs := false
-			for _, lhselt := range set {
-				if lhselt.Equal(rhselt) {
-					rhsinlhs = true
+	case Array:
+		return Bool(slices.ContainsFunc(l, right.Equal)), nil
+	case Map:
+		return Bool(IsMapKey(right) && l.ContainsKey(right)), nil
+	case Set:
+		switch right.Type() {
+		case TermTypeInteger, TermTypeBytes, TermTypeString, TermTypeDate, TermTypeBool, TermTypeSet, TermTypeNull, TermTypeArray, TermTypeMap:
+		default:
+			return nil, fmt.Errorf("datalog: unexpected Contains right value type: %d", right.Type())
+		}
+		if rhsset, ok := right.(Set); ok {
+			for _, elt := range rhsset {
+				if !l.contains(elt) {
+					return Bool(false), nil
 				}
 			}
-			if !rhsinlhs {
-				return Bool(false), nil
-			}
+			return Bool(true), nil
 		}
-		return Bool(true), nil
+		return Bool(l.contains(right)), nil
+	default:
+		return nil, errors.New("datalog: Contains left value must be a Set")
 	}
-
-	if slices.ContainsFunc(set, right.Equal) {
-		return Bool(true), nil
-	}
-
-	return Bool(false), nil
 }
 
 // Intersection returns the intersection of two sets
@@ -805,9 +809,16 @@ func (Prefix) Type() BinaryOpType {
 	return BinaryPrefix
 }
 func (Prefix) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
+	if aleft, ok := left.(Array); ok {
+		aright, ok := right.(Array)
+		if !ok {
+			return nil, fmt.Errorf("datalog: Prefix requires right value to be an Array, got %T", right)
+		}
+		return Bool(aleft.HasPrefix(aright)), nil
+	}
 	sleft, ok := left.(String)
 	if !ok {
-		return nil, fmt.Errorf("datalog: Prefix requires left value to be a String, got %T", left)
+		return nil, fmt.Errorf("datalog: Prefix requires left value to be a String or Array, got %T", left)
 	}
 	sright, ok := right.(String)
 	if !ok {
@@ -825,17 +836,23 @@ func (Prefix) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 	return Bool(strings.HasPrefix(ls, rs)), nil
 }
 
-// Suffix returns true when the left string ends with the right string.
-// left and right must be String.
+// Suffix returns true when left ends with right (String or Array).
 type Suffix struct{}
 
 func (Suffix) Type() BinaryOpType {
 	return BinarySuffix
 }
 func (Suffix) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
+	if aleft, ok := left.(Array); ok {
+		aright, ok := right.(Array)
+		if !ok {
+			return nil, fmt.Errorf("datalog: Suffix requires right value to be an Array, got %T", right)
+		}
+		return Bool(aleft.HasSuffix(aright)), nil
+	}
 	sleft, ok := left.(String)
 	if !ok {
-		return nil, fmt.Errorf("datalog: Suffix requires left value to be a String, got %T", left)
+		return nil, fmt.Errorf("datalog: Suffix requires left value to be a String or Array, got %T", left)
 	}
 	sright, ok := right.(String)
 	if !ok {
