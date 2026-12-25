@@ -4,7 +4,7 @@
 package datalog
 
 import (
-	"errors"
+	"fmt"
 	"iter"
 )
 
@@ -77,9 +77,13 @@ func (e *evaluator) evalExpressions(vars MatchedVariables) (bool, error) {
 			return false, err
 		}
 		if res == nil {
-			return false, errors.New("datalog: expression evaluated to nil")
+			return false, fmt.Errorf("%w: got nil", ErrNotBool)
 		}
-		if !res.Equal(Bool(true)) {
+		b, ok := res.(Bool)
+		if !ok {
+			return false, fmt.Errorf("%w: got type %d", ErrNotBool, res.Type())
+		}
+		if !b {
 			return false, nil
 		}
 	}

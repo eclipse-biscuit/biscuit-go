@@ -44,7 +44,7 @@ func TestGrammarPredicate(t *testing.T) {
 				Name: sptr("resource"),
 				IDs: []*Term{
 					{Variable: varptr("0")},
-					{String: sptr("read")},
+					{String: slptr("read")},
 				},
 			},
 		},
@@ -53,8 +53,8 @@ func TestGrammarPredicate(t *testing.T) {
 			Expected: &Predicate{
 				Name: sptr("right"),
 				IDs: []*Term{
-					{String: sptr("/a/file1.txt")},
-					{String: sptr("read")},
+					{String: slptr("/a/file1.txt")},
+					{String: slptr("read")},
 				},
 			},
 		},
@@ -63,8 +63,8 @@ func TestGrammarPredicate(t *testing.T) {
 			Expected: &Predicate{
 				Name: sptr("right"),
 				IDs: []*Term{
-					{String: sptr("/a/file1.txt")},
-					{String: sptr("read")},
+					{String: slptr("/a/file1.txt")},
+					{String: slptr("read")},
 				},
 			},
 		},
@@ -73,7 +73,7 @@ func TestGrammarPredicate(t *testing.T) {
 			Expected: &Predicate{
 				Name: sptr("right"),
 				IDs: []*Term{
-					{String: sptr("/a/file1.txt")},
+					{String: slptr("/a/file1.txt")},
 					{Variable: varptr("1")},
 				},
 			},
@@ -94,7 +94,7 @@ func TestGrammarPredicate(t *testing.T) {
 				Name: sptr("right"),
 				IDs: []*Term{
 					{Variable: varptr("1")},
-					{Set: &SetLiteral{Elements: []*Term{{Bytes: hexsptr("41414141")}, {String: sptr("sym")}}}},
+					{Set: &SetLiteral{Elements: []*Term{{Bytes: hexsptr("41414141")}, {String: slptr("sym")}}}},
 				},
 			},
 		},
@@ -369,8 +369,8 @@ func TestGrammarCheck(t *testing.T) {
 
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("a")},
-										{String: sptr("b")},
+										{String: slptr("a")},
+										{String: slptr("b")},
 									},
 								},
 							},
@@ -379,8 +379,8 @@ func TestGrammarCheck(t *testing.T) {
 
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("b")},
-										{String: sptr("c")},
+										{String: slptr("b")},
+										{String: slptr("c")},
 									},
 								},
 							},
@@ -399,8 +399,8 @@ func TestGrammarCheck(t *testing.T) {
 								Predicate: &Predicate{
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("a")},
-										{String: sptr("b")},
+										{String: slptr("a")},
+										{String: slptr("b")},
 									},
 								},
 							},
@@ -408,8 +408,8 @@ func TestGrammarCheck(t *testing.T) {
 								Predicate: &Predicate{
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("b")},
-										{String: sptr("c")},
+										{String: slptr("b")},
+										{String: slptr("c")},
 									},
 								},
 							},
@@ -428,8 +428,8 @@ func TestGrammarCheck(t *testing.T) {
 								Predicate: &Predicate{
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("a")},
-										{String: sptr("b")},
+										{String: slptr("a")},
+										{String: slptr("b")},
 									},
 								},
 							},
@@ -437,8 +437,8 @@ func TestGrammarCheck(t *testing.T) {
 								Predicate: &Predicate{
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("b")},
-										{String: sptr("c")},
+										{String: slptr("b")},
+										{String: slptr("c")},
 									},
 								},
 							},
@@ -450,8 +450,8 @@ func TestGrammarCheck(t *testing.T) {
 								Predicate: &Predicate{
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("a")},
-										{String: sptr("b")},
+										{String: slptr("a")},
+										{String: slptr("b")},
 									},
 								},
 							},
@@ -459,8 +459,8 @@ func TestGrammarCheck(t *testing.T) {
 								Predicate: &Predicate{
 									Name: sptr("parent"),
 									IDs: []*Term{
-										{String: sptr("b")},
-										{String: sptr("c")},
+										{String: slptr("b")},
+										{String: slptr("c")},
 									},
 								},
 							},
@@ -526,7 +526,7 @@ func TestGrammarCheck(t *testing.T) {
 																							Expr6: &Expr6{
 																								Left: &ExprTerm{
 																									Term: &Term{
-																										String: sptr("test"),
+																										String: slptr("test"),
 																									},
 																								},
 																							},
@@ -745,6 +745,8 @@ func paramptr(s string) *Parameter {
 	p := Parameter(s)
 	return &p
 }
+
+func slptr(s string) *StringLiteral { v := StringLiteral(s); return &v }
 
 func sptr(s string) *string {
 	return &s
