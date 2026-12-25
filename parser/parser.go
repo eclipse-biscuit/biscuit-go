@@ -33,10 +33,9 @@ var BiscuitLexerRules = []lexer.SimpleRule{
 	{Name: "Hex", Pattern: `hex:([0-9a-fA-F]{2})*`},
 	{Name: "PublicKey", Pattern: `\b(ed25519|secp256r1)/[0-9a-fA-F]+`},
 	{Name: "Dot", Pattern: `\.`},
-	{Name: "Arrow", Pattern: `<-`},
 	{Name: "Or", Pattern: `\|\|`},
 	{Name: "And", Pattern: `&&`},
-	{Name: "Operator", Pattern: `===|==|>=|<=|>|<|\+|-|\*`},
+	{Name: "Operator", Pattern: `===|==|!==|!=|>=|<=|>|<|\+|-|\*`},
 	{Name: "Comment", Pattern: `//[^\n]*`},
 	{Name: "String", Pattern: `"(\\["\\n]|[^"\\])*"`},
 	{Name: "InvalidString", Pattern: `"(\\.|[^"\\])*"`},
@@ -55,6 +54,7 @@ var (
 	biscuitLexer  = lexer.MustSimple(BiscuitLexerRules)
 	tokIdent      = biscuitLexer.Symbols()["Ident"]
 	tokUpperIdent = biscuitLexer.Symbols()["UpperIdent"]
+	tokInt        = biscuitLexer.Symbols()["Int"]
 )
 
 var DefaultParserOptions = []participle.Option{

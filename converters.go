@@ -221,7 +221,76 @@ func checkBlockVersionFeatures(input *pb.Block, block *Block) error {
 			}
 		}
 	}
+	if req := blockReadMinVersion(block); ver < req {
+		return fmt.Errorf("biscuit: block version %d does not support v%d features", ver, req)
+	}
 	return nil
+}
+
+// blockReadMinVersion returns the minimum block version required on decode for
+// terms and expressions in block, matching biscuit-rust's read-side validation.
+func blockReadMinVersion(block *Block) uint32 {
+	ver := MinSchemaVersion
+	if block.facts != nil {
+		for _, f := range *block.facts {
+			ver = max(ver, predReadMinVersion(f.Predicate))
+		}
+	}
+	for _, r := range block.rules {
+		ver = max(ver, ruleReadMinVersion(r))
+	}
+	for _, c := range block.checks {
+		for _, q := range c.Queries {
+			ver = max(ver, ruleReadMinVersion(q))
+		}
+	}
+	return ver
+}
+
+func ruleReadMinVersion(r datalog.Rule) uint32 {
+	ver := predReadMinVersion(r.Head)
+	for _, p := range r.Body {
+		ver = max(ver, predReadMinVersion(p))
+	}
+	for _, e := range r.Expressions {
+		ver = max(ver, exprReadMinVersion(e))
+	}
+	return ver
+}
+
+func predReadMinVersion(p datalog.Predicate) uint32 {
+	ver := MinSchemaVersion
+	for _, t := range p.Terms {
+		ver = max(ver, termReadMinVersion(t))
+	}
+	return ver
+}
+
+func termReadMinVersion(t datalog.Term) uint32 {
+	if s, ok := t.(datalog.Set); ok {
+		ver := MinSchemaVersion
+		for _, e := range s {
+			ver = max(ver, termReadMinVersion(e))
+		}
+		return ver
+	}
+	return MinSchemaVersion
+}
+
+func exprReadMinVersion(e datalog.Expression) uint32 {
+	ver := MinSchemaVersion
+	for _, op := range e {
+		switch op := op.(type) {
+		case datalog.Value:
+			ver = max(ver, termReadMinVersion(op.ID))
+		case datalog.BinaryOp:
+			switch op.BinaryOpFunc.Type() {
+			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
+				ver = max(ver, 4)
+			}
+		}
+	}
+	return ver
 }
 
 /*func tokenSignatureToProtoSignature(ts *sig.TokenSignature) *pb.Signature {

@@ -1247,3 +1247,38 @@ func TestPrint(t *testing.T) {
 		})
 	}
 }
+
+func TestV31Operators(t *testing.T) {
+	syms := &SymbolTable{}
+	tests := []struct {
+		name    string
+		op      BinaryOpFunc
+		left    Term
+		right   Term
+		want    Term
+		wantErr bool
+	}{
+		{name: "not equal true", op: NotEqual{}, left: Integer(1), right: Integer(2), want: Bool(true)},
+		{name: "not equal false", op: NotEqual{}, left: Integer(2), right: Integer(2), want: Bool(false)},
+		{name: "not equal type mismatch", op: NotEqual{}, left: Integer(1), right: Bool(true), wantErr: true},
+		{name: "bitwise and", op: BitwiseAnd{}, left: Integer(6), right: Integer(3), want: Integer(2)},
+		{name: "bitwise or", op: BitwiseOr{}, left: Integer(1), right: Integer(2), want: Integer(3)},
+		{name: "bitwise xor", op: BitwiseXor{}, left: Integer(3), right: Integer(3), want: Integer(0)},
+		{name: "bitwise bad type", op: BitwiseAnd{}, left: Bool(true), right: Integer(1), wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := Expression{Value{tc.left}, Value{tc.right}, BinaryOp{tc.op}}
+			got, err := expr.Evaluate(nil, syms)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Evaluate() = %v, want error", got)
+				}
+				return
+			}
+			if err != nil || !got.Equal(tc.want) {
+				t.Fatalf("Evaluate() = (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+}

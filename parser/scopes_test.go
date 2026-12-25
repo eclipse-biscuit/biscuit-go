@@ -249,3 +249,45 @@ func TestStringEscapesAndNegationPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestLessThanNegativeIntAndRuleArrow(t *testing.T) {
+	p := New()
+
+	validChecks := []string{
+		`check if 1<-2`,
+		`check if a($x), $x<-2`,
+		`check if a($x), $x < -2`,
+	}
+	for _, src := range validChecks {
+		if _, err := p.Check(src, nil); err != nil {
+			t.Fatalf("Check(%q) err = %v", src, err)
+		}
+	}
+
+	if _, err := p.Rule(`r($x) <- a($x), $x<-2`, nil); err != nil {
+		t.Fatalf("Rule with $x<-2 err = %v", err)
+	}
+	if _, err := p.Block(`r($x) <- a($x), $x<-2;`, nil); err != nil {
+		t.Fatalf("Block with $x<-2 err = %v", err)
+	}
+
+	invalidBlocks := []string{
+		`r($x) < - a($x);`,
+		"r($x) <\n- a($x);",
+		`r($x) <- ;`,
+		`a(1) b(2);`,
+		`a(- 2);`,
+		`check if a($x), $x < - 2;`,
+	}
+	for _, src := range invalidBlocks {
+		if _, err := p.Block(src, nil); err == nil {
+			t.Fatalf("Block(%q) succeeded, want error", src)
+		}
+	}
+	if _, err := p.Rule(`r($x) < - a($x)`, nil); err == nil {
+		t.Fatal("Rule with whitespace inside <- succeeded, want error")
+	}
+	if _, err := p.Fact(`a(- 2)`, nil); err == nil {
+		t.Fatal("Fact with whitespace inside negative integer succeeded, want error")
+	}
+}

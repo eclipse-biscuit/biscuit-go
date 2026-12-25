@@ -65,6 +65,7 @@ type BiscuitError struct {
 			InvalidSignature string `json:"InvalidSignature"`
 		} `json:"Signature"`
 	} `json:"Format"`
+	Execution any `json:"Execution"`
 }
 
 type World struct {
@@ -123,9 +124,7 @@ func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
 	// Samples that require v3.1-v3.3 features planned for Phase 2 (operators,
 	// null, heterogeneous equality, closures, arrays/maps, extern::, string escapes).
 	switch c.Filename {
-	case "test027_integer_wraparound.bc",
-		"test028_expressions_v4.bc",
-		"test030_null.bc",
+	case "test030_null.bc",
 		"test031_heterogeneous_equal.bc",
 		"test032_laziness_closures.bc",
 		"test033_typeof.bc",
@@ -223,6 +222,8 @@ func CompareError(authorization_error error, sample_error *BiscuitError, t *test
 	error_string := authorization_error.Error()
 	if sample_error.Format != nil {
 		require.Equal(t, error_string, "biscuit: invalid signature")
+	} else if sample_error.Execution != nil {
+		require.ErrorIs(t, authorization_error, biscuit.ErrExecution)
 	} else if sample_error.FailedLogic != nil {
 		if sample_error.FailedLogic.Unauthorized != nil {
 			// todo check the block and check ids (if there is a single failed check, because the lib only reports one)

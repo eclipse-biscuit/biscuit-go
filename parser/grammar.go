@@ -81,6 +81,58 @@ func (s *StringLiteral) Capture(values []string) error {
 
 var stringUnescaper = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, "\n")
 
+// IntLiteral parses signed 64-bit integer literals including math.MinInt64,
+// requiring `-` to be immediately adjacent to the digits (no whitespace).
+type IntLiteral int64
+
+func (n *IntLiteral) Parse(lex *lexer.PeekingLexer) error {
+	cp := lex.MakeCheckpoint()
+	tok := lex.Next()
+	raw := tok.Value
+	if tok.Value == "-" {
+		num := lex.Next()
+		if num.Type != tokInt || num.Pos.Offset != tok.Pos.Offset+1 {
+			lex.LoadCheckpoint(cp)
+			return participle.NextMatch
+		}
+		raw = "-" + num.Value
+	} else if tok.Type != tokInt {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return err
+	}
+	*n = IntLiteral(v)
+	return nil
+}
+
+// RuleArrow parses `<-` as two adjacent `<` and `-` tokens (no whitespace),
+// so `<` followed by a negative integer literal (`$a<-2`) is not shadowed by
+// a single lexer rule.
+type RuleArrow struct{}
+
+func (*RuleArrow) Parse(lex *lexer.PeekingLexer) error {
+	cp := lex.MakeCheckpoint()
+	lt := lex.Next()
+	if lt.Value != "<" {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
+	}
+	minus := lex.Next()
+	if minus.Value != "-" || minus.Pos.Offset != lt.Pos.Offset+1 {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
+	}
+	return nil
+}
+
+type RuleTail struct {
+	Arrow RuleArrow      `@@`
+	Body  []*RuleElement `@@ ("," @@)*`
+}
+
 type Bool bool
 
 func (b *Bool) Capture(values []string) error {
@@ -101,11 +153,11 @@ type Block struct {
 }
 
 type BlockElement struct {
-	Scopes     *ScopeClause   `@@`
-	Check      *Check         `| @@`
-	Predicate  *Predicate     `| @@`
-	RuleBody   []*RuleElement `("<-" @@ ("," @@)*)?`
-	RuleScopes *ScopeClause   `@@?`
+	Scopes     *ScopeClause `@@`
+	Check      *Check       `| @@`
+	Predicate  *Predicate   `| @@`
+	RuleTail   *RuleTail    `@@?`
+	RuleScopes *ScopeClause `@@?`
 }
 
 type ParametersMap map[string]biscuit.Term
@@ -124,10 +176,10 @@ func (e *BlockElement) appendTo(out *biscuit.ParsedBlock, parameters ParametersM
 			return err
 		}
 		out.Checks = append(out.Checks, *c)
-	case e.Predicate != nil && e.RuleBody != nil:
+	case e.Predicate != nil && e.RuleTail != nil:
 		rule := Rule{
 			Head:   e.Predicate,
-			Body:   e.RuleBody,
+			Body:   e.RuleTail.Body,
 			Scopes: e.RuleScopes,
 		}
 		r, err := rule.ToBiscuit(parameters)
@@ -249,7 +301,8 @@ func (sc *ScopeClause) ToBiscuit() ([]biscuit.Scope, error) {
 type Rule struct {
 	Comments []*Comment     `@Comment*`
 	Head     *Predicate     `@@`
-	Body     []*RuleElement `"<-" @@ ("," @@)*`
+	Arrow    RuleArrow      `@@`
+	Body     []*RuleElement `@@ ("," @@)*`
 	Scopes   *ScopeClause   `@@?`
 }
 
@@ -311,7 +364,7 @@ type Term struct {
 	Bytes     *HexString     `| @@`
 	String    *StringLiteral `| @String`
 	Date      *string        `| @DateTime`
-	Integer   *int64         `| @Int`
+	Integer   *IntLiteral    `| @@`
 	Bool      *Bool          `| @Bool`
 	Set       *SetLiteral    `| @@`
 }
@@ -351,12 +404,17 @@ const (
 	OpUnion
 	OpLength
 	OpNegate
+	OpNotEqual
+	OpBitwiseAnd
+	OpBitwiseOr
+	OpBitwiseXor
 )
 
 var operatorMap = map[string]Operator{
 	"+": OpAdd,
 	"-": OpSub, "*": OpMul, "/": OpDiv, "&&": OpAnd, "||": OpOr, "<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
-	"==": OpEqual, "===": OpEqual, "contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength}
+	"==": OpEqual, "===": OpEqual, "!=": OpNotEqual, "!==": OpNotEqual, "&": OpBitwiseAnd, "|": OpBitwiseOr, "^": OpBitwiseXor,
+	"contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength}
 
 func (o *Operator) Capture(s []string) error {
 	*o = operatorMap[s[0]]
@@ -384,13 +442,44 @@ type OpExpr2 struct {
 }
 
 type Expr2 struct {
-	Left  *Expr3   `@@`
+	Left  *ExprXor `@@`
 	Right *OpExpr3 `@@?`
 }
 
 type OpExpr3 struct {
-	Operator Operator `@("<=" | ">=" | "<" | ">" | "===" | "==")`
-	Expr3    *Expr3   `@@`
+	Operator Operator `@("<=" | ">=" | "<" | ">" | "===" | "==" | "!==" | "!=")`
+	Expr3    *ExprXor `@@`
+}
+
+// Bitwise precedence per spec: ^ binds loosest, then |, then &.
+type ExprXor struct {
+	Left  *ExprBitOr   `@@`
+	Right []*OpExprXor `@@*`
+}
+
+type OpExprXor struct {
+	Operator Operator   `@("^")`
+	Expr     *ExprBitOr `@@`
+}
+
+type ExprBitOr struct {
+	Left  *ExprBitAnd    `@@`
+	Right []*OpExprBitOr `@@*`
+}
+
+type OpExprBitOr struct {
+	Operator Operator    `@("|")`
+	Expr     *ExprBitAnd `@@`
+}
+
+type ExprBitAnd struct {
+	Left  *Expr3          `@@`
+	Right []*OpExprBitAnd `@@*`
+}
+
+type OpExprBitAnd struct {
+	Operator Operator `@("&")`
+	Expr     *Expr3   `@@`
 }
 
 type Expr3 struct {
@@ -477,6 +566,51 @@ func (e *Expr2) toExpr(expr *biscuit.Expression, parameters ParametersMap) error
 	}
 	if e.Right != nil {
 		return e.Right.toExpr(expr, parameters)
+	}
+	return nil
+}
+
+func (e *ExprXor) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	for _, op := range e.Right {
+		if err := op.Expr.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		if err := op.Operator.toExpr(expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ExprBitOr) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	for _, op := range e.Right {
+		if err := op.Expr.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		if err := op.Operator.toExpr(expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ExprBitAnd) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	for _, op := range e.Right {
+		if err := op.Expr.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		if err := op.Operator.toExpr(expr); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -685,6 +819,14 @@ func (op *Operator) toExpr(expr *biscuit.Expression) error {
 		biscuit_op = biscuit.BinaryIntersection
 	case OpUnion:
 		biscuit_op = biscuit.BinaryUnion
+	case OpNotEqual:
+		biscuit_op = biscuit.BinaryNotEqual
+	case OpBitwiseAnd:
+		biscuit_op = biscuit.BinaryBitwiseAnd
+	case OpBitwiseOr:
+		biscuit_op = biscuit.BinaryBitwiseOr
+	case OpBitwiseXor:
+		biscuit_op = biscuit.BinaryBitwiseXor
 	default:
 		return fmt.Errorf("parser: unsupported operator %d", *op)
 	}
@@ -740,7 +882,7 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 	var biscuitTerm biscuit.Term
 	switch {
 	case a.Integer != nil:
-		biscuitTerm = biscuit.Integer(*a.Integer)
+		biscuitTerm = biscuit.Integer(int64(*a.Integer))
 	case a.String != nil:
 		biscuitTerm = biscuit.String(string(*a.String))
 	case a.Variable != nil:

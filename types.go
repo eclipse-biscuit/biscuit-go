@@ -42,6 +42,9 @@ func ruleMinVersion(r datalog.Rule) uint32 {
 	if len(r.Scopes) > 0 {
 		ver = max(ver, 4)
 	}
+	for _, e := range r.Expressions {
+		ver = max(ver, exprMinVersion(e))
+	}
 	return ver
 }
 
@@ -74,6 +77,19 @@ func blockMinVersion(b *Block) uint32 {
 	}
 	if b.externalSignature != nil || b.externalKey != nil {
 		ver = max(ver, minThirdPartyBlockVersion)
+	}
+	return ver
+}
+
+func exprMinVersion(e datalog.Expression) uint32 {
+	ver := MinSchemaVersion
+	for _, op := range e {
+		if b, ok := op.(datalog.BinaryOp); ok {
+			switch b.BinaryOpFunc.Type() {
+			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
+				ver = max(ver, 4)
+			}
+		}
 	}
 	return ver
 }
@@ -462,6 +478,10 @@ const (
 	BinaryOr
 	BinaryIntersection
 	BinaryUnion
+	BinaryNotEqual
+	BinaryBitwiseAnd
+	BinaryBitwiseOr
+	BinaryBitwiseXor
 )
 
 func (BinaryOp) Type() OpType {
@@ -503,6 +523,14 @@ func (op BinaryOp) convert(symbols *datalog.SymbolTable) datalog.Op {
 		return datalog.BinaryOp{BinaryOpFunc: datalog.Intersection{}}
 	case BinaryUnion:
 		return datalog.BinaryOp{BinaryOpFunc: datalog.Union{}}
+	case BinaryNotEqual:
+		return datalog.BinaryOp{BinaryOpFunc: datalog.NotEqual{}}
+	case BinaryBitwiseAnd:
+		return datalog.BinaryOp{BinaryOpFunc: datalog.BitwiseAnd{}}
+	case BinaryBitwiseOr:
+		return datalog.BinaryOp{BinaryOpFunc: datalog.BitwiseOr{}}
+	case BinaryBitwiseXor:
+		return datalog.BinaryOp{BinaryOpFunc: datalog.BitwiseXor{}}
 	default:
 		panic(fmt.Sprintf("biscuit: cannot convert invalid binary op type: %v", op))
 	}
@@ -544,6 +572,14 @@ func fromDatalogBinaryOp(symbols *datalog.SymbolTable, dbBinary datalog.BinaryOp
 		return BinaryIntersection, nil
 	case datalog.BinaryUnion:
 		return BinaryUnion, nil
+	case datalog.BinaryNotEqual:
+		return BinaryNotEqual, nil
+	case datalog.BinaryBitwiseAnd:
+		return BinaryBitwiseAnd, nil
+	case datalog.BinaryBitwiseOr:
+		return BinaryBitwiseOr, nil
+	case datalog.BinaryBitwiseXor:
+		return BinaryBitwiseXor, nil
 	default:
 		return BinaryUndefined, fmt.Errorf("unsupported datalog binary op: %v", dbBinary.BinaryOpFunc.Type())
 	}

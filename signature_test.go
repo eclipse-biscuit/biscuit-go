@@ -662,6 +662,22 @@ func TestProtoBlockValidationAndSetDedup(t *testing.T) {
 				Checks:  []*pb.Check{{Kind: &checkReject}},
 			},
 		},
+		{
+			name: "v3 block rejects v3.1 bitwise op",
+			block: &pb.Block{
+				Version: &v3,
+				Checks: []*pb.Check{{
+					Queries: []*pb.Rule{{
+						Head: &pb.Predicate{Name: proto.Uint64(0)},
+						Expressions: []*pb.Expression{{
+							Ops: []*pb.Op{{
+								Content: &pb.Op_Binary{Binary: &pb.OpBinary{Kind: pb.OpBinary_BitwiseAnd.Enum()}},
+							}},
+						}},
+					}},
+				}},
+			},
+		},
 	}
 
 	for _, tc := range tests {

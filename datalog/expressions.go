@@ -303,6 +303,14 @@ func (op BinaryOp) Print(left, right string) string {
 		out = fmt.Sprintf("%s.intersection(%s)", left, right)
 	case BinaryUnion:
 		out = fmt.Sprintf("%s.union(%s)", left, right)
+	case BinaryNotEqual:
+		out = fmt.Sprintf("%s !== %s", left, right)
+	case BinaryBitwiseAnd:
+		out = fmt.Sprintf("%s & %s", left, right)
+	case BinaryBitwiseOr:
+		out = fmt.Sprintf("%s | %s", left, right)
+	case BinaryBitwiseXor:
+		out = fmt.Sprintf("%s ^ %s", left, right)
 	default:
 		out = fmt.Sprintf("unknown(%s, %s)", left, right)
 	}
@@ -334,6 +342,10 @@ const (
 	BinaryOr
 	BinaryIntersection
 	BinaryUnion
+	BinaryNotEqual
+	BinaryBitwiseAnd
+	BinaryBitwiseOr
+	BinaryBitwiseXor
 )
 
 // LessThan returns true when left is less than right.
@@ -834,6 +846,66 @@ func (Or) Eval(left Term, right Term, _ *SymbolTable) (Term, error) {
 	}
 
 	return Bool(bleft || bright), nil
+}
+
+// NotEqual returns true when left and right have the same type and are not equal.
+type NotEqual struct{}
+
+func (NotEqual) Type() BinaryOpType { return BinaryNotEqual }
+func (NotEqual) Eval(left, right Term, syms *SymbolTable) (Term, error) {
+	eq, err := (Equal{}).Eval(left, right, syms)
+	if err != nil {
+		return nil, err
+	}
+	return !eq.(Bool), nil
+}
+
+// BitwiseAnd performs bitwise AND on two Integers.
+type BitwiseAnd struct{}
+
+func (BitwiseAnd) Type() BinaryOpType { return BinaryBitwiseAnd }
+func (BitwiseAnd) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	a, ok := left.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseAnd requires left Integer, got %T", left)
+	}
+	b, ok := right.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseAnd requires right Integer, got %T", right)
+	}
+	return a & b, nil
+}
+
+// BitwiseOr performs bitwise OR on two Integers.
+type BitwiseOr struct{}
+
+func (BitwiseOr) Type() BinaryOpType { return BinaryBitwiseOr }
+func (BitwiseOr) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	a, ok := left.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseOr requires left Integer, got %T", left)
+	}
+	b, ok := right.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseOr requires right Integer, got %T", right)
+	}
+	return a | b, nil
+}
+
+// BitwiseXor performs bitwise XOR on two Integers.
+type BitwiseXor struct{}
+
+func (BitwiseXor) Type() BinaryOpType { return BinaryBitwiseXor }
+func (BitwiseXor) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	a, ok := left.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseXor requires left Integer, got %T", left)
+	}
+	b, ok := right.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseXor requires right Integer, got %T", right)
+	}
+	return a ^ b, nil
 }
 
 type stack []Term

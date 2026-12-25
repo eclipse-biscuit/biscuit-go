@@ -468,7 +468,7 @@ func TestGrammarCheck(t *testing.T) {
 								Expression: &Expression{
 									Left: &Expr1{
 										Left: &Expr2{
-											Left: &Expr3{
+											Left: &ExprXor{Left: &ExprBitOr{Left: &ExprBitAnd{Left: &Expr3{
 												Left: &Expr4{
 													Left: &Expr5{
 														Expr6: &Expr6{
@@ -480,10 +480,10 @@ func TestGrammarCheck(t *testing.T) {
 														},
 													},
 												},
-											},
+											}}}},
 											Right: &OpExpr3{
 												Operator: OpGreaterThan,
-												Expr3: &Expr3{
+												Expr3: &ExprXor{Left: &ExprBitOr{Left: &ExprBitAnd{Left: &Expr3{
 													Left: &Expr4{
 														Left: &Expr5{
 															Expr6: &Expr6{
@@ -495,7 +495,7 @@ func TestGrammarCheck(t *testing.T) {
 															},
 														},
 													},
-												},
+												}}}},
 											},
 										},
 									},
@@ -505,7 +505,7 @@ func TestGrammarCheck(t *testing.T) {
 								Expression: &Expression{
 									Left: &Expr1{
 										Left: &Expr2{
-											Left: &Expr3{
+											Left: &ExprXor{Left: &ExprBitOr{Left: &ExprBitAnd{Left: &Expr3{
 												Left: &Expr4{
 													Left: &Expr5{
 														Expr6: &Expr6{
@@ -520,7 +520,7 @@ func TestGrammarCheck(t *testing.T) {
 																	Expression: &Expression{
 																		Left: &Expr1{
 																			Left: &Expr2{
-																				Left: &Expr3{
+																				Left: &ExprXor{Left: &ExprBitOr{Left: &ExprBitAnd{Left: &Expr3{
 																					Left: &Expr4{
 																						Left: &Expr5{
 																							Expr6: &Expr6{
@@ -532,7 +532,7 @@ func TestGrammarCheck(t *testing.T) {
 																							},
 																						},
 																					},
-																				},
+																				}}}},
 																			},
 																		},
 																	},
@@ -541,7 +541,7 @@ func TestGrammarCheck(t *testing.T) {
 														},
 													},
 												},
-											},
+											}}}},
 										},
 									},
 								},
@@ -592,12 +592,14 @@ func TestGrammarBlock(t *testing.T) {
 								{Variable: varptr("var")},
 							},
 						},
-						RuleBody: []*RuleElement{
-							{
-								Predicate: &Predicate{
-									Name: sptr("body"),
-									IDs: []*Term{
-										{Variable: varptr("var")},
+						RuleTail: &RuleTail{
+							Body: []*RuleElement{
+								{
+									Predicate: &Predicate{
+										Name: sptr("body"),
+										IDs: []*Term{
+											{Variable: varptr("var")},
+										},
 									},
 								},
 							},
@@ -670,12 +672,14 @@ func TestGrammarAuthorizer(t *testing.T) {
 									{Variable: varptr("var")},
 								},
 							},
-							RuleBody: []*RuleElement{
-								{
-									Predicate: &Predicate{
-										Name: sptr("body"),
-										IDs: []*Term{
-											{Variable: varptr("var")},
+							RuleTail: &RuleTail{
+								Body: []*RuleElement{
+									{
+										Predicate: &Predicate{
+											Name: sptr("body"),
+											IDs: []*Term{
+												{Variable: varptr("var")},
+											},
 										},
 									},
 								},
@@ -752,8 +756,9 @@ func sptr(s string) *string {
 	return &s
 }
 
-func i64ptr(i int64) *int64 {
-	return &i
+func i64ptr(i int64) *IntLiteral {
+	v := IntLiteral(i)
+	return &v
 }
 
 func hexsptr(s string) *HexString {
