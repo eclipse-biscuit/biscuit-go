@@ -606,10 +606,6 @@ func TestConvertInvalTermsets(t *testing.T) {
 		in   datalog.Set
 	}{
 		{
-			desc: "empty set",
-			in:   datalog.Set{},
-		},
-		{
 			desc: "mixed element types",
 			in: datalog.Set{
 				syms.Insert("abc"),
@@ -638,12 +634,6 @@ func TestConvertInvalTermsets(t *testing.T) {
 		desc string
 		in   *pb.Term
 	}{
-		{
-			desc: "empty set",
-			in: &pb.Term{Content: &pb.Term_Set{Set: &pb.TermSet{
-				Set: []*pb.Term{},
-			}}},
-		},
 		{
 			desc: "mixed element types",
 			in: &pb.Term{Content: &pb.Term_Set{Set: &pb.TermSet{

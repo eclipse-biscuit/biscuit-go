@@ -205,12 +205,15 @@ func (d SymbolDebugger) Term(t Term) string {
 	case Variable:
 		return "$" + d.Var(t)
 	case Set:
+		if len(t) == 0 {
+			return "{,}"
+		}
 		elts := make([]string, len(t))
 		for i, e := range t {
 			elts[i] = d.Term(e)
 		}
 		sort.Strings(elts)
-		return fmt.Sprintf("[%s]", strings.Join(elts, ", "))
+		return fmt.Sprintf("{%s}", strings.Join(elts, ", "))
 	default:
 		return t.String()
 	}
