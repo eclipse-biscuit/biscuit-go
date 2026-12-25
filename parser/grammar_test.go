@@ -516,7 +516,7 @@ func TestGrammarCheck(t *testing.T) {
 															},
 															Right: []*OpExpr7{
 																{
-																	Operator: OpPrefix,
+																	Method: "starts_with",
 																	Arg: &MethodArg{Expression: &Expression{
 																		Left: &Expr1{
 																			Left: &Expr2{
