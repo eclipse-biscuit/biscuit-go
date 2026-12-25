@@ -288,7 +288,7 @@ func exprReadMinVersion(e datalog.Expression) uint32 {
 		case datalog.Value:
 			ver = max(ver, termReadMinVersion(op.ID))
 		case datalog.UnaryOp:
-			if op.UnaryOpFunc.Type() == datalog.UnaryTypeOf {
+			if t := op.UnaryOpFunc.Type(); t == datalog.UnaryTypeOf || t == datalog.UnaryFfi {
 				ver = max(ver, 6)
 			}
 		case datalog.Closure:
@@ -298,7 +298,7 @@ func exprReadMinVersion(e datalog.Expression) uint32 {
 			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
 				ver = max(ver, 4)
 			case datalog.BinaryHeterogeneousEqual, datalog.BinaryHeterogeneousNotEqual,
-				datalog.BinaryLazyAnd, datalog.BinaryLazyOr, datalog.BinaryAll, datalog.BinaryAny:
+				datalog.BinaryLazyAnd, datalog.BinaryLazyOr, datalog.BinaryAll, datalog.BinaryAny, datalog.BinaryFfi:
 				ver = max(ver, 6)
 			}
 		}

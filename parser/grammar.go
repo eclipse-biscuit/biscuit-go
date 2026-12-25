@@ -445,11 +445,12 @@ const (
 )
 
 var operatorMap = map[string]Operator{
-	"+": OpAdd,
-	"-": OpSub, "*": OpMul, "/": OpDiv, "&&": OpAnd, "||": OpOr, "<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
-	"==": OpHeterogeneousEqual, "===": OpEqual, "!=": OpHeterogeneousNotEqual, "!==": OpNotEqual, "&": OpBitwiseAnd, "|": OpBitwiseOr, "^": OpBitwiseXor,
-	"contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength, "type": OpTypeOf,
-	"all": OpAll, "any": OpAny, "try_or": OpTryOr, "get": OpGet}
+	"+": OpAdd, "-": OpSub, "*": OpMul, "/": OpDiv,
+	"&&": OpAnd, "||": OpOr,
+	"<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
+	"==": OpHeterogeneousEqual, "===": OpEqual, "!=": OpHeterogeneousNotEqual, "!==": OpNotEqual,
+	"&": OpBitwiseAnd, "|": OpBitwiseOr, "^": OpBitwiseXor,
+}
 
 func (o *Operator) Capture(s []string) error {
 	*o = operatorMap[s[0]]
@@ -548,8 +549,8 @@ type Expr6 struct {
 }
 
 type OpExpr7 struct {
-	Operator Operator   `Dot @("matches" | "starts_with" | "ends_with" | "contains" | "union" | "intersection" | "length" | "type" | "all" | "any" | "try_or" | "get")`
-	Arg      *MethodArg `"(" @@? ")"`
+	Method string     `Dot @Ident`
+	Arg    *MethodArg `"(" @@? ")"`
 }
 
 type MethodArg struct {
@@ -719,7 +720,7 @@ func (e *Expr6) toExpr(expr *biscuit.Expression, parameters ParametersMap) error
 		return err
 	}
 	for _, op := range e.Right {
-		if op.Operator == OpTryOr {
+		if op.Method == "try_or" {
 			receiver := slices.Clone((*expr)[start:])
 			*expr = append((*expr)[:start], biscuit.Closure{Body: receiver})
 		}
@@ -815,7 +816,29 @@ func (e *OpExpr7) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr7) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	switch e.Operator {
+	if name, ok := strings.CutPrefix(e.Method, "extern::"); ok {
+		if name == "" {
+			return errors.New("parser: extern:: method requires a function name")
+		}
+		if e.Arg == nil {
+			*expr = append(*expr, biscuit.ExternUnary{Name: name})
+			return nil
+		}
+		if e.Arg.Expression == nil {
+			return errors.New("parser: extern:: method does not accept a closure argument")
+		}
+		if err := e.Arg.Expression.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		*expr = append(*expr, biscuit.ExternBinary{Name: name})
+		return nil
+	}
+
+	op, ok := methodOperators[e.Method]
+	if !ok {
+		return fmt.Errorf("parser: unknown method %q", e.Method)
+	}
+	switch op {
 	case OpLength, OpTypeOf:
 		if e.Arg != nil {
 			return errors.New("parser: unary method takes no arguments")
@@ -840,7 +863,22 @@ func (e *OpExpr7) toExpr(expr *biscuit.Expression, parameters ParametersMap) err
 			return err
 		}
 	}
-	return e.Operator.toExpr(expr)
+	return op.toExpr(expr)
+}
+
+var methodOperators = map[string]Operator{
+	"matches":      OpMatches,
+	"starts_with":  OpPrefix,
+	"ends_with":    OpSuffix,
+	"contains":     OpContains,
+	"union":        OpUnion,
+	"intersection": OpIntersection,
+	"length":       OpLength,
+	"type":         OpTypeOf,
+	"all":          OpAll,
+	"any":          OpAny,
+	"try_or":       OpTryOr,
+	"get":          OpGet,
 }
 
 func (op *Operator) ToExpr(expr *biscuit.Expression) {

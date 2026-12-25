@@ -722,6 +722,22 @@ func TestProtoBlockValidationAndSetDedup(t *testing.T) {
 				}},
 			},
 		},
+		{
+			name: "v5 block rejects v3.3 ffi op",
+			block: &pb.Block{
+				Version: &v5,
+				Checks: []*pb.Check{{
+					Queries: []*pb.Rule{{
+						Head: &pb.Predicate{Name: proto.Uint64(0)},
+						Expressions: []*pb.Expression{{
+							Ops: []*pb.Op{{
+								Content: &pb.Op_Unary{Unary: &pb.OpUnary{Kind: pb.OpUnary_Ffi.Enum(), FfiName: proto.Uint64(0)}},
+							}},
+						}},
+					}},
+				}},
+			},
+		},
 	}
 
 	for _, tc := range tests {

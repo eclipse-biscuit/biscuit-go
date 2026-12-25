@@ -45,6 +45,7 @@ type evaluator struct {
 	combineIt   *combineIt
 	expressions []Expression
 	symbols     *SymbolTable
+	externs     ExternFuncs
 	budget      *runBudget
 }
 
@@ -53,12 +54,14 @@ func newEvaluator(
 	expressions []Expression,
 	facts []factWithOrigin,
 	symbols *SymbolTable,
+	externs ExternFuncs,
 	budget *runBudget,
 ) *evaluator {
 	return &evaluator{
 		combineIt:   newCombineIt(predicates, facts, budget),
 		expressions: expressions,
 		symbols:     symbols,
+		externs:     externs,
 		budget:      budget,
 	}
 }
@@ -72,7 +75,7 @@ func (e *evaluator) evalExpressions(vars MatchedVariables) (bool, error) {
 		if err := e.budget.tick(1); err != nil {
 			return false, err
 		}
-		res, err := expr.evaluate(vars, scratch, e.budget)
+		res, err := expr.evaluate(vars, scratch, e.externs, e.budget)
 		if err != nil {
 			return false, err
 		}

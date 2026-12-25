@@ -120,7 +120,7 @@ func exprMinVersion(e datalog.Expression) uint32 {
 		case datalog.Value:
 			ver = max(ver, termMinVersion(op.ID))
 		case datalog.UnaryOp:
-			if op.UnaryOpFunc.Type() == datalog.UnaryTypeOf {
+			if t := op.UnaryOpFunc.Type(); t == datalog.UnaryTypeOf || t == datalog.UnaryFfi {
 				ver = max(ver, 6)
 			}
 		case datalog.Closure:
@@ -131,7 +131,7 @@ func exprMinVersion(e datalog.Expression) uint32 {
 			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
 				ver = max(ver, 4)
 			case datalog.BinaryHeterogeneousEqual, datalog.BinaryHeterogeneousNotEqual,
-				datalog.BinaryLazyAnd, datalog.BinaryLazyOr, datalog.BinaryAll, datalog.BinaryAny, datalog.BinaryTryOr, datalog.BinaryGet:
+				datalog.BinaryLazyAnd, datalog.BinaryLazyOr, datalog.BinaryAll, datalog.BinaryAny, datalog.BinaryTryOr, datalog.BinaryGet, datalog.BinaryFfi:
 				ver = max(ver, 6)
 			}
 		}
@@ -569,6 +569,13 @@ func fromDatalogUnaryOp(symbols *datalog.SymbolTable, dlUnary datalog.UnaryOp) (
 		return UnaryLength, nil
 	case datalog.UnaryTypeOf:
 		return UnaryTypeOf, nil
+	case datalog.UnaryFfi:
+		ffi := dlUnary.UnaryOpFunc.(datalog.Ffi)
+		name, err := lookupSymbol(symbols, uint64(ffi.Name))
+		if err != nil {
+			return UnaryUndefined, err
+		}
+		return ExternUnary{Name: name}, nil
 	default:
 		return UnaryUndefined, fmt.Errorf("unsupported datalog unary op: %v", dlUnary.UnaryOpFunc.Type())
 	}
@@ -739,9 +746,36 @@ func fromDatalogBinaryOp(symbols *datalog.SymbolTable, dbBinary datalog.BinaryOp
 		return BinaryTryOr, nil
 	case datalog.BinaryGet:
 		return BinaryGet, nil
+	case datalog.BinaryFfi:
+		ffi := dbBinary.BinaryOpFunc.(datalog.FfiBinary)
+		name, err := lookupSymbol(symbols, uint64(ffi.Name))
+		if err != nil {
+			return BinaryUndefined, err
+		}
+		return ExternBinary{Name: name}, nil
 	default:
 		return BinaryUndefined, fmt.Errorf("unsupported datalog binary op: %v", dbBinary.BinaryOpFunc.Type())
 	}
+}
+
+// ExternUnary calls a unary host extern:: function (`x.extern::name()`).
+type ExternUnary struct {
+	Name string
+}
+
+func (ExternUnary) Type() OpType { return OpTypeUnary }
+func (e ExternUnary) convert(symbols *datalog.SymbolTable) datalog.Op {
+	return datalog.UnaryOp{UnaryOpFunc: datalog.Ffi{Name: symbols.Insert(e.Name)}}
+}
+
+// ExternBinary calls a binary host extern:: function (`x.extern::name(y)`).
+type ExternBinary struct {
+	Name string
+}
+
+func (ExternBinary) Type() OpType { return OpTypeBinary }
+func (e ExternBinary) convert(symbols *datalog.SymbolTable) datalog.Op {
+	return datalog.BinaryOp{BinaryOpFunc: datalog.FfiBinary{Name: symbols.Insert(e.Name)}}
 }
 
 type Check struct {

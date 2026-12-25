@@ -575,3 +575,89 @@ func TestSerializePoliciesVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthorizerWithExternFuncs(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := []AuthorizerOption{
+		WithExternFuncs(map[string]ExternFunc{
+			"is_even": func(left, _ Term) (Term, error) {
+				n, ok := left.(Integer)
+				if !ok {
+					return nil, errors.New("expected int")
+				}
+				return Bool(n%2 == 0), nil
+			},
+			"nil_term": func(_, _ Term) (Term, error) {
+				return nil, nil
+			},
+		}),
+		WithExternFuncs(map[string]ExternFunc{
+			"sum_eq": func(left, right Term) (Term, error) {
+				return Bool(left.(Integer)+right.(Integer) == 10), nil
+			},
+		}),
+	}
+
+	tests := []struct {
+		name      string
+		expr      Expression
+		wantErrIs error
+	}{
+		{
+			name: "composed unary and binary externs succeed",
+			expr: Expression{
+				Value{Integer(4)},
+				ExternUnary{Name: "is_even"},
+				Closure{Body: Expression{Value{Integer(4)}, Value{Integer(6)}, ExternBinary{Name: "sum_eq"}}},
+				BinaryLazyAnd,
+			},
+		},
+		{
+			name: "nil return wraps ErrExecution",
+			expr: Expression{
+				Value{Integer(1)},
+				ExternUnary{Name: "nil_term"},
+			},
+			wantErrIs: ErrExecution,
+		},
+		{
+			name: "unregistered extern wraps ErrExecution",
+			expr: Expression{
+				Value{Integer(1)},
+				ExternUnary{Name: "missing"},
+			},
+			wantErrIs: ErrExecution,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := tok.Authorizer(pub, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.AddPolicy(Policy{
+				Kind:    PolicyKindAllow,
+				Queries: []Rule{{Expressions: []Expression{tc.expr}}},
+			})
+			err = a.Authorize()
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("Authorize() err = %v, want errors.Is %v", err, tc.wantErrIs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Authorize() err = %v, want nil", err)
+			}
+		})
+	}
+}

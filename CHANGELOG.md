@@ -1,7 +1,16 @@
 # Unreleased
 
+## Features
+
+- Add Biscuit Datalog v3.1 to v3.3 support: `trusting` scopes, `check all`, `reject if`, `!==`, bitwise `&`/`|`/`^`, `null`, lenient `==`/`!=`, `.type()`, closures (lazy `&&`/`||`, `.all()`, `.any()`, `.try_or()`), arrays, maps, `.get()`, and `extern::` FFI calls (#186) (Steve Sloan, Antonio Ojea)
+- Add third-party blocks (`ThirdPartyBlockRequest`, `ThirdPartyBlockContents`, `NewThirdPartyBlockBuilder`, `AppendThirdPartyBlock`) and `secp256r1` (P-256) signing/verification support (`NewBuilderWithSigner`, `AuthorizerFrom`, `PublicKeyFrom`, `ParsePublicKey`) (#186) (Steve Sloan, Antonio Ojea)
+
 ## Breaking changes
 
+- Raise minimum Go version to 1.25 (#186) (Steve Sloan, Antonio Ojea)
+- Update Datalog v3.3 syntax and expression semantics: sets now use `{a, b}` / `{,}` (arrays use `[a, b]`), `==`/`!=` emit lenient equality (use `===`/`!==` for strict equality), `&&`/`||` are lazy, invalid regular expressions evaluate to `false`, and expression execution errors return `ErrExecution` (#186) (Steve Sloan, Antonio Ojea)
+- Enforce `World` run limits across the whole token in `Authorizer` instead of per block (#186) (Steve Sloan, Antonio Ojea)
+- Add `AddAuthorityScope` to `Builder`, `AddScope` to `BlockBuilder` and `Authorizer`, and update `parser` AST types (`BlockElement`, `Check`, `CheckQuery`, `Rule`, `Term`, `Parameter`, `Expr*`, `OpExpr*`) for v3.1–v3.3 grammar (#186) (Steve Sloan, Antonio Ojea)
 - Update protobuf schema to Biscuit spec v3.3 (`b3d3fe2`), removing the `V2` suffix from `pb` message and field names (`FactV2` -> `Fact`, `RuleV2` -> `Rule`, `CheckV2` -> `Check`, `PredicateV2` -> `Predicate`, `ExpressionV2` -> `Expression`, `TermV2` -> `Term`, `Block.{Facts,Rules,Checks}V2` -> `Block.{Facts,Rules,Checks}`, and `File_biscuit_proto` -> `File_schema_proto`). Wire format and root `biscuit` package API are unchanged (#206) (Antonio Ojea)
 
 # `v2.2.3`
