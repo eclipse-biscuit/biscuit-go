@@ -89,12 +89,12 @@ func TestGrammarPredicate(t *testing.T) {
 			},
 		},
 		{
-			Input: `right($1, [hex:41414141, "sym"])`,
+			Input: `right($1, {hex:41414141, "sym"})`,
 			Expected: &Predicate{
 				Name: sptr("right"),
 				IDs: []*Term{
 					{Variable: varptr("1")},
-					{Set: []*Term{{Bytes: hexsptr("41414141")}, {String: sptr("sym")}}},
+					{Set: &SetLiteral{Elements: []*Term{{Bytes: hexsptr("41414141")}, {String: sptr("sym")}}}},
 				},
 			},
 		},
@@ -193,7 +193,7 @@ func TestGrammarExpression(t *testing.T) {
 			},
 		},
 		{
-			Input: `[1, 2, 3].contains($0)`,
+			Input: `{1, 2, 3}.contains($0)`,
 			Expected: &biscuit.Expression{
 				biscuit.Value{Term: biscuit.Set{biscuit.Integer(1), biscuit.Integer(2), biscuit.Integer(3)}},
 				biscuit.Value{Term: biscuit.Variable("0")},
@@ -201,7 +201,7 @@ func TestGrammarExpression(t *testing.T) {
 			},
 		},
 		{
-			Input: `![4,5,6].contains($0)`,
+			Input: `!{4,5,6}.contains($0)`,
 			Expected: &biscuit.Expression{
 				biscuit.Value{Term: biscuit.Set{biscuit.Integer(4), biscuit.Integer(5), biscuit.Integer(6)}},
 				biscuit.Value{Term: biscuit.Variable("0")},
@@ -242,7 +242,7 @@ func TestGrammarExpression(t *testing.T) {
 			},
 		},
 		{
-			Input: `["abc", "def"].contains($0)`,
+			Input: `{"abc", "def"}.contains($0)`,
 			Expected: &biscuit.Expression{
 				biscuit.Value{Term: biscuit.Set{biscuit.String("abc"), biscuit.String("def")}},
 				biscuit.Value{Term: biscuit.Variable("0")},
@@ -250,7 +250,7 @@ func TestGrammarExpression(t *testing.T) {
 			},
 		},
 		{
-			Input: `!["abc", "def"].contains($0)`,
+			Input: `!{"abc", "def"}.contains($0)`,
 			Expected: &biscuit.Expression{
 				biscuit.Value{Term: biscuit.Set{biscuit.String("abc"), biscuit.String("def")}},
 				biscuit.Value{Term: biscuit.Variable("0")},
@@ -275,7 +275,7 @@ func TestGrammarExpression(t *testing.T) {
 			},
 		},
 		{
-			Input: `[hex:41, hex:42, hex:43].contains($0)`,
+			Input: `{hex:41, hex:42, hex:43}.contains($0)`,
 			Expected: &biscuit.Expression{
 				biscuit.Value{Term: biscuit.Set{biscuit.Bytes([]byte("A")),
 					biscuit.Bytes([]byte("B")), biscuit.Bytes([]byte("C"))}},
@@ -284,7 +284,7 @@ func TestGrammarExpression(t *testing.T) {
 			},
 		},
 		{
-			Input: `![hex:41, hex:42, hex:43].contains($0)`,
+			Input: `!{hex:41, hex:42, hex:43}.contains($0)`,
 			Expected: &biscuit.Expression{
 				biscuit.Value{Term: biscuit.Set{biscuit.Bytes([]byte("A")),
 					biscuit.Bytes([]byte("B")), biscuit.Bytes([]byte("C"))}},
@@ -294,7 +294,7 @@ func TestGrammarExpression(t *testing.T) {
 			},
 		},
 		{
-			Input: `[hex:41].union([hex:42]).intersection([hex:41]).length() == $0`,
+			Input: `{hex:41}.union({hex:42}).intersection({hex:41}).length() == $0`,
 			Expected: &biscuit.Expression{
 				biscuit.Value{Term: biscuit.Set{biscuit.Bytes([]byte("A"))}},
 				biscuit.Value{Term: biscuit.Set{biscuit.Bytes([]byte("B"))}},
