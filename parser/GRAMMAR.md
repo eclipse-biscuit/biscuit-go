@@ -43,7 +43,7 @@ Constraints allows performing checks on a variable, below is the list of availab
 - Equal: `$s == "abc"`
 - Starts with: `$s.starts_with("abc")`
 - Ends with: `$s.ends_with("abc")`
-- Regular expression: `$s.matches("^abc\s+def$") `
+- Regular expression: `$s.matches("^abc\\s+def$")`
 - Contains: `$s.contains("abc")`
 - Length: `$s.length()`
 
@@ -76,10 +76,10 @@ The operators have the following precedence (highest to lowest):
 
 | Operators                   | Associativity    |
 |-----------------------------|------------------|
-| `!` (prefix)                | not associative  |
 | `*`, `/`                    | left-associative |
 | `+`, `-`                    | left-associative |
-| `>`, `>=`, `<`, `<=`, `==`  | not associative  |
+| `!` (prefix)                | not associative  |
+| `>`, `>=`, `<`, `<=`, `===`, `==` | not associative |
 | `&&`                        | left-associative |
 | `||`                        | left-associative |
 

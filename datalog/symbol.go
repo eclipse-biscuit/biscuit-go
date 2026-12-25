@@ -196,12 +196,19 @@ type SymbolDebugger struct {
 	*SymbolTable
 }
 
+// Quote writes a string as Datalog source with \" and \\ escaped.
+func Quote(s string) string {
+	return `"` + stringEscaper.Replace(s) + `"`
+}
+
+var stringEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 // Term prints a term, resolving strings and variables through the symbol
 // table, including inside sets.
 func (d SymbolDebugger) Term(t Term) string {
 	switch t := t.(type) {
 	case String:
-		return "\"" + d.Str(t) + "\""
+		return Quote(d.Str(t))
 	case Variable:
 		return "$" + d.Var(t)
 	case Set:

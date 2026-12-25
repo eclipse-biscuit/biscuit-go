@@ -477,3 +477,27 @@ func TestAuthorizerReuseNoDuplicateRules(t *testing.T) {
 		t.Fatalf("rules after Reset + Query = %d, want 2 (first_run must not persist)", got)
 	}
 }
+
+func TestAuthorizerQueryWrapsExecutionError(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := tok.Authorizer(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.Query(Rule{
+		Head: Predicate{Name: "q"},
+		Expressions: []Expression{
+			{Value{Integer(1)}, Value{Integer(0)}, BinaryDiv},
+		},
+	})
+	if !errors.Is(err, ErrExecution) {
+		t.Fatalf("Query(1/0) err = %v, want errors.Is %v", err, ErrExecution)
+	}
+}
