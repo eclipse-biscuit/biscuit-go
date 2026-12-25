@@ -137,6 +137,43 @@ func tokenIDToProtoIDV2(input datalog.Term) (*pb.Term, error) {
 		pbId = &pb.Term{
 			Content: &pb.Term_Null{Null: &pb.Empty{}},
 		}
+	case datalog.TermTypeArray:
+		arr := input.(datalog.Array)
+		pbElts := make([]*pb.Term, len(arr))
+		for i, elt := range arr {
+			if elt.Type() == datalog.TermTypeVariable {
+				return nil, errors.New("biscuit: failed to convert token ID to proto ID: array cannot contain variable")
+			}
+			pbElt, err := tokenIDToProtoIDV2(elt)
+			if err != nil {
+				return nil, err
+			}
+			pbElts[i] = pbElt
+		}
+		pbId = &pb.Term{Content: &pb.Term_Array{Array: &pb.Array{Array: pbElts}}}
+	case datalog.TermTypeMap:
+		m := datalog.NewMap(input.(datalog.Map)...)
+		pbEntries := make([]*pb.MapEntry, len(m))
+		for i, e := range m {
+			var pbKey *pb.MapKey
+			switch k := e.Key.(type) {
+			case datalog.Integer:
+				pbKey = &pb.MapKey{Content: &pb.MapKey_Integer{Integer: int64(k)}}
+			case datalog.String:
+				pbKey = &pb.MapKey{Content: &pb.MapKey_String_{String_: uint64(k)}}
+			default:
+				return nil, fmt.Errorf("biscuit: invalid map key type: %T", e.Key)
+			}
+			if e.Value.Type() == datalog.TermTypeVariable {
+				return nil, errors.New("biscuit: failed to convert token ID to proto ID: map cannot contain variable")
+			}
+			pbVal, err := tokenIDToProtoIDV2(e.Value)
+			if err != nil {
+				return nil, err
+			}
+			pbEntries[i] = &pb.MapEntry{Key: pbKey, Value: pbVal}
+		}
+		pbId = &pb.Term{Content: &pb.Term_Map{Map: &pb.Map{Entries: pbEntries}}}
 	default:
 		return nil, fmt.Errorf("biscuit: failed to convert token ID to proto ID: unsupported id type: %v", input.Type())
 	}
@@ -185,6 +222,46 @@ func protoIDToTokenIDV2(input *pb.Term) (*datalog.Term, error) {
 		id = datalog.NewSet(datalogSet...)
 	case *pb.Term_Null:
 		id = datalog.Null{}
+	case *pb.Term_Array:
+		pbElts := input.GetArray().GetArray()
+		arr := make(datalog.Array, len(pbElts))
+		for i, pbElt := range pbElts {
+			if _, isVar := pbElt.GetContent().(*pb.Term_Variable); isVar {
+				return nil, errors.New("biscuit: failed to convert proto ID to token ID: array cannot contain variable")
+			}
+			elt, err := protoIDToTokenIDV2(pbElt)
+			if err != nil {
+				return nil, err
+			}
+			arr[i] = *elt
+		}
+		id = arr
+	case *pb.Term_Map:
+		pbEntries := input.GetMap().GetEntries()
+		entries := make([]datalog.MapEntry, len(pbEntries))
+		for i, pbEntry := range pbEntries {
+			if pbEntry == nil || pbEntry.Key == nil || pbEntry.Value == nil {
+				return nil, errors.New("biscuit: nil proto MapEntry")
+			}
+			var key datalog.Term
+			switch k := pbEntry.Key.GetContent().(type) {
+			case *pb.MapKey_Integer:
+				key = datalog.Integer(k.Integer)
+			case *pb.MapKey_String_:
+				key = datalog.String(k.String_)
+			default:
+				return nil, fmt.Errorf("biscuit: unsupported proto MapKey type: %T", pbEntry.Key.GetContent())
+			}
+			if _, isVar := pbEntry.Value.GetContent().(*pb.Term_Variable); isVar {
+				return nil, errors.New("biscuit: failed to convert proto ID to token ID: map cannot contain variable")
+			}
+			val, err := protoIDToTokenIDV2(pbEntry.Value)
+			if err != nil {
+				return nil, err
+			}
+			entries[i] = datalog.MapEntry{Key: key, Value: *val}
+		}
+		id = datalog.NewMap(entries...)
 	default:
 		return nil, fmt.Errorf("biscuit: failed to convert proto ID to token ID: unsupported id type: %T", input.GetContent())
 	}
@@ -455,6 +532,8 @@ func tokenExprBinaryToProtoExprBinary(op datalog.BinaryOp) (*pb.OpBinary, error)
 		pbBinaryKind = pb.OpBinary_Any
 	case datalog.BinaryTryOr:
 		pbBinaryKind = pb.OpBinary_TryOr
+	case datalog.BinaryGet:
+		pbBinaryKind = pb.OpBinary_Get
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported BinaryOpFunc type: %v", op.BinaryOpFunc.Type())
 	}
@@ -523,6 +602,8 @@ func protoExprBinaryToTokenExprBinary(op *pb.OpBinary) (datalog.BinaryOpFunc, er
 		binaryOp = datalog.Any{}
 	case pb.OpBinary_TryOr:
 		binaryOp = datalog.TryOr{}
+	case pb.OpBinary_Get:
+		binaryOp = datalog.Get{}
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported proto OpBinary type: %v", op.Kind)
 	}

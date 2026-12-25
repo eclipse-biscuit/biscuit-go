@@ -94,7 +94,7 @@ func TestGrammarPredicate(t *testing.T) {
 				Name: sptr("right"),
 				IDs: []*Term{
 					{Variable: varptr("1")},
-					{Set: &SetLiteral{Elements: []*Term{{Bytes: hexsptr("41414141")}, {String: slptr("sym")}}}},
+					{Set: &SetLiteral{Entries: []*BraceEntry{{Key: &Term{Bytes: hexsptr("41414141")}}, {Key: &Term{String: slptr("sym")}}}}},
 				},
 			},
 		},

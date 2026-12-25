@@ -92,7 +92,7 @@ func blockMinVersion(b *Block) uint32 {
 
 func termMinVersion(t datalog.Term) uint32 {
 	switch v := t.(type) {
-	case datalog.Null:
+	case datalog.Null, datalog.Array, datalog.Map:
 		return 6
 	case datalog.Set:
 		ver := MinSchemaVersion
@@ -131,7 +131,7 @@ func exprMinVersion(e datalog.Expression) uint32 {
 			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
 				ver = max(ver, 4)
 			case datalog.BinaryHeterogeneousEqual, datalog.BinaryHeterogeneousNotEqual,
-				datalog.BinaryLazyAnd, datalog.BinaryLazyOr, datalog.BinaryAll, datalog.BinaryAny, datalog.BinaryTryOr:
+				datalog.BinaryLazyAnd, datalog.BinaryLazyOr, datalog.BinaryAll, datalog.BinaryAny, datalog.BinaryTryOr, datalog.BinaryGet:
 				ver = max(ver, 6)
 			}
 		}
@@ -319,6 +319,32 @@ func fromDatalogID(symbols *datalog.SymbolTable, id datalog.Term) (Term, error) 
 		a = set
 	case datalog.TermTypeNull:
 		a = Null{}
+	case datalog.TermTypeArray:
+		dlArr := id.(datalog.Array)
+		arr := make(Array, len(dlArr))
+		for i, elt := range dlArr {
+			term, err := fromDatalogID(symbols, elt)
+			if err != nil {
+				return nil, err
+			}
+			arr[i] = term
+		}
+		a = arr
+	case datalog.TermTypeMap:
+		dlMap := id.(datalog.Map)
+		m := make(Map, len(dlMap))
+		for i, entry := range dlMap {
+			k, err := fromDatalogID(symbols, entry.Key)
+			if err != nil {
+				return nil, err
+			}
+			v, err := fromDatalogID(symbols, entry.Value)
+			if err != nil {
+				return nil, err
+			}
+			m[i] = MapEntry{Key: k, Value: v}
+		}
+		a = m
 	default:
 		return nil, fmt.Errorf("unsupported term type: %v", id.Type())
 	}
@@ -582,6 +608,7 @@ const (
 	BinaryAll
 	BinaryAny
 	BinaryTryOr
+	BinaryGet
 )
 
 func (BinaryOp) Type() OpType {
@@ -645,6 +672,8 @@ func (op BinaryOp) convert(symbols *datalog.SymbolTable) datalog.Op {
 		return datalog.BinaryOp{BinaryOpFunc: datalog.Any{}}
 	case BinaryTryOr:
 		return datalog.BinaryOp{BinaryOpFunc: datalog.TryOr{}}
+	case BinaryGet:
+		return datalog.BinaryOp{BinaryOpFunc: datalog.Get{}}
 	default:
 		panic(fmt.Sprintf("biscuit: cannot convert invalid binary op type: %v", op))
 	}
@@ -708,6 +737,8 @@ func fromDatalogBinaryOp(symbols *datalog.SymbolTable, dbBinary datalog.BinaryOp
 		return BinaryAny, nil
 	case datalog.BinaryTryOr:
 		return BinaryTryOr, nil
+	case datalog.BinaryGet:
+		return BinaryGet, nil
 	default:
 		return BinaryUndefined, fmt.Errorf("unsupported datalog binary op: %v", dbBinary.BinaryOpFunc.Type())
 	}
@@ -782,6 +813,8 @@ const (
 	TermTypeBool
 	TermTypeSet
 	TermTypeNull
+	TermTypeArray
+	TermTypeMap
 )
 
 type Term interface {
@@ -865,6 +898,51 @@ type Null struct{}
 func (Null) Type() TermType                              { return TermTypeNull }
 func (Null) convert(_ *datalog.SymbolTable) datalog.Term { return datalog.Null{} }
 func (Null) String() string                              { return "null" }
+
+type Array []Term
+
+func (Array) Type() TermType { return TermTypeArray }
+func (a Array) convert(symbols *datalog.SymbolTable) datalog.Term {
+	out := make(datalog.Array, len(a))
+	for i, e := range a {
+		out[i] = e.convert(symbols)
+	}
+	return out
+}
+func (a Array) String() string {
+	elts := make([]string, len(a))
+	for i, e := range a {
+		elts[i] = e.String()
+	}
+	return fmt.Sprintf("[%s]", strings.Join(elts, ", "))
+}
+
+type MapEntry struct {
+	Key   Term
+	Value Term
+}
+
+type Map []MapEntry
+
+func (Map) Type() TermType { return TermTypeMap }
+func (m Map) convert(symbols *datalog.SymbolTable) datalog.Term {
+	entries := make([]datalog.MapEntry, len(m))
+	for i, e := range m {
+		entries[i] = datalog.MapEntry{
+			Key:   e.Key.convert(symbols),
+			Value: e.Value.convert(symbols),
+		}
+	}
+	return datalog.NewMap(entries...)
+}
+func (m Map) String() string {
+	parts := make([]string, len(m))
+	for i, e := range m {
+		parts[i] = fmt.Sprintf("%s: %s", e.Key.String(), e.Value.String())
+	}
+	sort.Strings(parts)
+	return fmt.Sprintf("{%s}", strings.Join(parts, ", "))
+}
 
 type PolicyKind byte
 

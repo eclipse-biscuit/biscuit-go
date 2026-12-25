@@ -35,7 +35,10 @@ func TestParameterAndSetSyntax(t *testing.T) {
 		{name: "singleton hex", src: `f({hex:01})`, want: `f({hex:01})`},
 		{name: "set with param", src: `f({{p}})`, want: `f({"ok"})`},
 		{name: "inner whitespace rejected", src: `f({ p })`, wantErr: true},
-		{name: "empty braces rejected", src: `f({})`, wantErr: true},
+		{name: "empty map", src: `f({})`, want: `f({})`},
+		{name: "empty array", src: `f([])`, want: `f([])`},
+		{name: "array", src: `f([1, "a"])`, want: `f([1, "a"])`},
+		{name: "map", src: `f({"a": 1, 2: "b"})`, want: `f({"a": 1, 2: "b"})`},
 	}
 
 	for _, tc := range tests {
@@ -291,5 +294,101 @@ func TestLessThanNegativeIntAndRuleArrow(t *testing.T) {
 	}
 	if _, err := p.Fact(`a(- 2)`, nil); err == nil {
 		t.Fatal("Fact with whitespace inside negative integer succeeded, want error")
+	}
+}
+
+func TestVariablesRejectedInCollections(t *testing.T) {
+	p := New()
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{name: "variable in array", src: `check if [$x] == [1]`},
+		{name: "nested variable in array", src: `check if [[$x]] == [[1]]`},
+		{name: "variable in map value", src: `check if {"a": $x} == {"a": 1}`},
+		{name: "nested variable in map value", src: `check if {"a": [$x]} == {"a": [1]}`},
+		{name: "variable in rule head array", src: `r([$x]) <- f($x)`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := p.Block(tc.src+";", nil); err == nil {
+				t.Fatalf("Block(%q) succeeded, want error rejecting variable in collection", tc.src)
+			}
+		})
+	}
+
+	// Duplicate map keys keep last value and sets of arrays/maps deduplicate.
+	mf, err := p.Fact(`m({"a": 1, "a": 2})`, nil)
+	if err != nil {
+		t.Fatalf("Fact(dup map) err = %v", err)
+	}
+	if got, ok := mf.IDs[0].(biscuit.Map); !ok || len(got) != 1 || got[0].Value != biscuit.Integer(2) {
+		t.Fatalf("dup map = %#v, want 1 entry with value 2", mf.IDs[0])
+	}
+	sf, err := p.Fact(`s({[1, 2], [1, 2]})`, nil)
+	if err != nil {
+		t.Fatalf("Fact(dup array set) err = %v", err)
+	}
+	if got, ok := sf.IDs[0].(biscuit.Set); !ok || len(got) != 1 {
+		t.Fatalf("dup array set = %#v, want len 1", sf.IDs[0])
+	}
+
+	// Un-deduplicated Set/Map parameters must compare symmetrically and keep last map key.
+	paramCases := []struct {
+		name    string
+		src     string
+		params  ParametersMap
+		wantLen int
+	}{
+		{
+			name: "distinct sets inside array do not drop element",
+			src:  `f({[{s1}], [{s2}]})`,
+			params: ParametersMap{
+				"s1": biscuit.Set{biscuit.Integer(1), biscuit.Integer(1)},
+				"s2": biscuit.Set{biscuit.Integer(1), biscuit.Integer(2)},
+			},
+			wantLen: 2,
+		},
+		{
+			name: "distinct maps with dup keys do not drop element",
+			src:  `f({{m1}, {m2}})`,
+			params: ParametersMap{
+				"m1": biscuit.Map{
+					{Key: biscuit.String("a"), Value: biscuit.Integer(1)},
+					{Key: biscuit.String("a"), Value: biscuit.Integer(1)},
+				},
+				"m2": biscuit.Map{
+					{Key: biscuit.String("a"), Value: biscuit.Integer(1)},
+					{Key: biscuit.String("b"), Value: biscuit.Integer(2)},
+				},
+			},
+			wantLen: 2,
+		},
+		{
+			name: "semantically identical maps deduplicate",
+			src:  `f({{m1}, {m2}})`,
+			params: ParametersMap{
+				"m1": biscuit.Map{
+					{Key: biscuit.String("a"), Value: biscuit.Integer(1)},
+					{Key: biscuit.String("a"), Value: biscuit.Integer(2)},
+				},
+				"m2": biscuit.Map{
+					{Key: biscuit.String("a"), Value: biscuit.Integer(2)},
+				},
+			},
+			wantLen: 1,
+		},
+	}
+	for _, tc := range paramCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := p.Fact(tc.src, tc.params)
+			if err != nil {
+				t.Fatalf("Fact(%q) err = %v", tc.src, err)
+			}
+			got, ok := f.IDs[0].(biscuit.Set)
+			if !ok || len(got) != tc.wantLen {
+				t.Fatalf("Fact(%q) set = %#v (len %d), want len %d", tc.src, got, len(got), tc.wantLen)
+			}
+		})
 	}
 }

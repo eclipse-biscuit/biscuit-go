@@ -221,6 +221,20 @@ func (d SymbolDebugger) Term(t Term) string {
 		}
 		sort.Strings(elts)
 		return fmt.Sprintf("{%s}", strings.Join(elts, ", "))
+	case Array:
+		elts := make([]string, len(t))
+		for i, e := range t {
+			elts[i] = d.Term(e)
+		}
+		return fmt.Sprintf("[%s]", strings.Join(elts, ", "))
+	case Map:
+		entries := NewMap(t...)
+		parts := make([]string, len(entries))
+		for i, e := range entries {
+			parts[i] = fmt.Sprintf("%s: %s", d.Term(e.Key), d.Term(e.Value))
+		}
+		sort.Strings(parts)
+		return fmt.Sprintf("{%s}", strings.Join(parts, ", "))
 	default:
 		return t.String()
 	}
