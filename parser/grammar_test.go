@@ -331,8 +331,8 @@ func TestGrammarExpression(t *testing.T) {
 				biscuit.BinaryAdd,
 				biscuit.Value{Term: biscuit.Integer(7)},
 				biscuit.BinaryHeterogeneousEqual,
-				biscuit.Value{Term: biscuit.Bool(false)},
-				biscuit.BinaryOr,
+				biscuit.Closure{Body: biscuit.Expression{biscuit.Value{Term: biscuit.Bool(false)}}},
+				biscuit.BinaryLazyOr,
 			},
 		},
 	}
@@ -517,7 +517,7 @@ func TestGrammarCheck(t *testing.T) {
 															Right: []*OpExpr7{
 																{
 																	Operator: OpPrefix,
-																	Expression: &Expression{
+																	Arg: &MethodArg{Expression: &Expression{
 																		Left: &Expr1{
 																			Left: &Expr2{
 																				Left: &ExprXor{Left: &ExprBitOr{Left: &ExprBitAnd{Left: &Expr3{
@@ -535,7 +535,7 @@ func TestGrammarCheck(t *testing.T) {
 																				}}}},
 																			},
 																		},
-																	},
+																	}},
 																},
 															},
 														},

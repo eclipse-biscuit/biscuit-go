@@ -413,13 +413,17 @@ const (
 	OpTypeOf
 	OpHeterogeneousEqual
 	OpHeterogeneousNotEqual
+	OpAll
+	OpAny
+	OpTryOr
 )
 
 var operatorMap = map[string]Operator{
 	"+": OpAdd,
 	"-": OpSub, "*": OpMul, "/": OpDiv, "&&": OpAnd, "||": OpOr, "<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
 	"==": OpHeterogeneousEqual, "===": OpEqual, "!=": OpHeterogeneousNotEqual, "!==": OpNotEqual, "&": OpBitwiseAnd, "|": OpBitwiseOr, "^": OpBitwiseXor,
-	"contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength, "type": OpTypeOf}
+	"contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength, "type": OpTypeOf,
+	"all": OpAll, "any": OpAny, "try_or": OpTryOr}
 
 func (o *Operator) Capture(s []string) error {
 	*o = operatorMap[s[0]]
@@ -518,8 +522,18 @@ type Expr6 struct {
 }
 
 type OpExpr7 struct {
-	Operator   Operator    `Dot @("matches" | "starts_with" | "ends_with" | "contains" | "union" | "intersection" | "length" | "type")`
-	Expression *Expression `"(" @@? ")"`
+	Operator Operator   `Dot @("matches" | "starts_with" | "ends_with" | "contains" | "union" | "intersection" | "length" | "type" | "all" | "any" | "try_or")`
+	Arg      *MethodArg `"(" @@? ")"`
+}
+
+type MethodArg struct {
+	Closure    *ClosureArg `@@`
+	Expression *Expression `| @@`
+}
+
+type ClosureArg struct {
+	Param Variable    `@Variable "->"`
+	Body  *Expression `@@`
 }
 
 type ExprTerm struct {
@@ -674,10 +688,15 @@ func (e *Expr6) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *Expr6) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	start := len(*expr)
 	if err := e.Left.toExpr(expr, parameters); err != nil {
 		return err
 	}
 	for _, op := range e.Right {
+		if op.Operator == OpTryOr {
+			receiver := slices.Clone((*expr)[start:])
+			*expr = append((*expr)[:start], biscuit.Closure{Body: receiver})
+		}
 		if err := op.toExpr(expr, parameters); err != nil {
 			return err
 		}
@@ -711,10 +730,12 @@ func (e *OpExpr1) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr1) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if err := e.Expr1.toExpr(expr, parameters); err != nil {
+	var body biscuit.Expression
+	if err := e.Expr1.toExpr(&body, parameters); err != nil {
 		return err
 	}
-	return e.Operator.toExpr(expr)
+	*expr = append(*expr, biscuit.Closure{Body: body}, biscuit.BinaryLazyOr)
+	return nil
 }
 
 func (e *OpExpr2) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
@@ -722,10 +743,12 @@ func (e *OpExpr2) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr2) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if err := e.Expr2.toExpr(expr, parameters); err != nil {
+	var body biscuit.Expression
+	if err := e.Expr2.toExpr(&body, parameters); err != nil {
 		return err
 	}
-	return e.Operator.toExpr(expr)
+	*expr = append(*expr, biscuit.Closure{Body: body}, biscuit.BinaryLazyAnd)
+	return nil
 }
 
 func (e *OpExpr3) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
@@ -766,15 +789,28 @@ func (e *OpExpr7) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr7) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if e.Operator == OpLength || e.Operator == OpTypeOf {
-		if e.Expression != nil {
+	switch e.Operator {
+	case OpLength, OpTypeOf:
+		if e.Arg != nil {
 			return errors.New("parser: unary method takes no arguments")
 		}
-	} else {
-		if e.Expression == nil {
+	case OpAll, OpAny:
+		if e.Arg == nil || e.Arg.Closure == nil {
+			return errors.New("parser: .all() and .any() require a closure argument ($p -> expr)")
+		}
+		var body biscuit.Expression
+		if err := e.Arg.Closure.Body.toExpr(&body, parameters); err != nil {
+			return err
+		}
+		*expr = append(*expr, biscuit.Closure{
+			Params: []biscuit.Variable{biscuit.Variable(e.Arg.Closure.Param)},
+			Body:   body,
+		})
+	default:
+		if e.Arg == nil || e.Arg.Expression == nil {
 			return errors.New("parser: method requires one expression argument")
 		}
-		if err := e.Expression.toExpr(expr, parameters); err != nil {
+		if err := e.Arg.Expression.toExpr(expr, parameters); err != nil {
 			return err
 		}
 	}
@@ -838,6 +874,12 @@ func (op *Operator) toExpr(expr *biscuit.Expression) error {
 		biscuit_op = biscuit.BinaryHeterogeneousEqual
 	case OpHeterogeneousNotEqual:
 		biscuit_op = biscuit.BinaryHeterogeneousNotEqual
+	case OpAll:
+		biscuit_op = biscuit.BinaryAll
+	case OpAny:
+		biscuit_op = biscuit.BinaryAny
+	case OpTryOr:
+		biscuit_op = biscuit.BinaryTryOr
 	default:
 		return fmt.Errorf("parser: unsupported operator %d", *op)
 	}

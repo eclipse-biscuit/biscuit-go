@@ -33,6 +33,7 @@ var BiscuitLexerRules = []lexer.SimpleRule{
 	{Name: "Hex", Pattern: `hex:([0-9a-fA-F]{2})*`},
 	{Name: "PublicKey", Pattern: `\b(ed25519|secp256r1)/[0-9a-fA-F]+`},
 	{Name: "Dot", Pattern: `\.`},
+	{Name: "ClosureArrow", Pattern: `->`},
 	{Name: "Or", Pattern: `\|\|`},
 	{Name: "And", Pattern: `&&`},
 	{Name: "Operator", Pattern: `===|==|!==|!=|>=|<=|>|<|\+|-|\*`},
@@ -59,7 +60,7 @@ var (
 
 var DefaultParserOptions = []participle.Option{
 	participle.Lexer(biscuitLexer),
-	participle.UseLookahead(1),
+	participle.UseLookahead(2),
 	participle.Elide("Whitespace", "EOL"),
 	participle.Map(normalizeKeyword, "Keyword"),
 	participle.Map(refuseInvalidString, "InvalidString"),
