@@ -339,6 +339,7 @@ type blockBuilder struct {
 	checks          []datalog.Check
 	scopes          []datalog.Scope
 	context         string
+	thirdParty      bool
 }
 
 var _ BlockBuilder = (*blockBuilder)(nil)
@@ -435,6 +436,7 @@ func (b *blockBuilder) Build() *Block {
 		checks:     checks,
 		scopes:     scopes,
 		context:    b.context,
+		thirdParty: b.thirdParty,
 	}
 	blk.version = blockMinVersion(blk)
 	return blk

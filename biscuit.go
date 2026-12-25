@@ -175,6 +175,9 @@ func (b *Biscuit) appendBlock(rng io.Reader, block *Block, rawPayload []byte, ex
 	if block == nil || block.symbols == nil {
 		return nil, errors.New("biscuit: append failed, nil block")
 	}
+	if extSig == nil && block.thirdParty {
+		return nil, errors.New("biscuit: cannot append third-party block with Append; use SignRequest and AppendThirdPartyBlock")
+	}
 
 	nextSecret := b.container.Proof.GetNextSecret()
 	if nextSecret == nil {
