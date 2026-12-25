@@ -4,36 +4,36 @@
 package biscuit
 
 import (
-	"bytes"
-	"crypto/rand"
-	"encoding/binary"
-
-	//"crypto/sha256"
+	"crypto"
 	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
+	biscuitcrypto "github.com/eclipse-biscuit/biscuit-go/v2/internal/crypto"
 	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
-
-	//"github.com/eclipse-biscuit/biscuit-go/sig"
 	"google.golang.org/protobuf/proto"
 )
 
-// Biscuit represents a valid Biscuit token
+// Biscuit represents a valid Biscuit token.
 // It contains multiple `Block` elements, the associated symbol table,
-// and a serialized version of this data
+// public key table, and a serialized version of this data.
 type Biscuit struct {
-	authority *Block
-	blocks    []*Block
-	symbols   *datalog.SymbolTable
-	container *pb.Biscuit
+	authority  *Block
+	blocks     []*Block
+	symbols    *datalog.SymbolTable
+	publicKeys *datalog.PublicKeyTable
+	container  *pb.Biscuit
 }
 
 var (
 	// ErrSymbolTableOverlap is returned when multiple blocks declare the same symbols
 	ErrSymbolTableOverlap = errors.New("biscuit: symbol table overlap")
+	// ErrPublicKeyTableOverlap is returned when multiple blocks declare the same public keys
+	ErrPublicKeyTableOverlap = errors.New("biscuit: public key table overlap")
 	// ErrInvalidAuthorityIndex occurs when an authority block index is not 0
 	ErrInvalidAuthorityIndex = errors.New("biscuit: invalid authority index")
 	// ErrInvalidAuthorityFact occurs when an authority fact is an ambient fact
@@ -50,13 +50,13 @@ var (
 	// ErrUnknownPublicKey is returned when verifying a biscuit with the wrong public key
 	ErrUnknownPublicKey = errors.New("biscuit: unknown public key")
 
-	ErrInvalidSignature = errors.New("biscuit: invalid signature")
+	ErrInvalidSignature = biscuitcrypto.ErrInvalidSignature
 
 	ErrInvalidSignatureSize = errors.New("biscuit: invalid signature size")
 
-	ErrInvalidKeySize = errors.New("biscuit: invalid key size")
+	ErrInvalidKeySize = biscuitcrypto.ErrInvalidKeySize
 
-	ErrUnsupportedAlgorithm = errors.New("biscuit: unsupported signature algorithm")
+	ErrUnsupportedAlgorithm = biscuitcrypto.ErrUnsupportedAlgorithm
 
 	// Deprecated: use ErrUnsupportedAlgorithm.
 	UnsupportedAlgorithm = ErrUnsupportedAlgorithm
@@ -71,7 +71,7 @@ type biscuitOption interface {
 	applyToBiscuit(*biscuitOptions) error
 }
 
-func newBiscuit(root ed25519.PrivateKey, baseSymbols *datalog.SymbolTable, authority *Block, opts ...biscuitOption) (*Biscuit, error) {
+func newBiscuit(root crypto.Signer, baseSymbols *datalog.SymbolTable, authority *Block, opts ...biscuitOption) (*Biscuit, error) {
 	options := biscuitOptions{
 		rng: rand.Reader,
 	}
@@ -81,15 +81,25 @@ func newBiscuit(root ed25519.PrivateKey, baseSymbols *datalog.SymbolTable, autho
 		}
 	}
 
-	symbols := baseSymbols.Clone()
+	signer, err := biscuitcrypto.NewSigner(root)
+	if err != nil {
+		return nil, err
+	}
 
+	symbols := baseSymbols.Clone()
 	if !symbols.IsDisjoint(authority.symbols) {
 		return nil, ErrSymbolTableOverlap
 	}
-
 	symbols.Extend(authority.symbols)
 
-	nextPublicKey, nextPrivateKey, _ := ed25519.GenerateKey(options.rng)
+	publicKeys := datalog.NewPublicKeyTable()
+	publicKeys.Extend(authority.publicKeys)
+
+	alg := signer.Algorithm()
+	nextPublicKey, nextPrivateKey, err := biscuitcrypto.GenerateKey(alg, options.rng)
+	if err != nil {
+		return nil, err
+	}
 
 	protoAuthority, err := tokenBlockToProtoBlock(authority)
 	if err != nil {
@@ -100,27 +110,31 @@ func newBiscuit(root ed25519.PrivateKey, baseSymbols *datalog.SymbolTable, autho
 		return nil, err
 	}
 
-	algorithm := pb.PublicKey_Ed25519
-	toSignAlgorithm := make([]byte, 4)
-	binary.LittleEndian.PutUint32(toSignAlgorithm[0:], uint32(pb.PublicKey_Ed25519))
-	toSign := append(marshalledAuthority[:], toSignAlgorithm...)
-	toSign = append(toSign, nextPublicKey[:]...)
-
-	signature := ed25519.Sign(root, toSign)
 	nextKey := &pb.PublicKey{
-		Algorithm: &algorithm,
+		Algorithm: &alg,
 		Key:       nextPublicKey,
 	}
-
 	signedBlock := &pb.SignedBlock{
-		Block:     marshalledAuthority,
-		NextKey:   nextKey,
-		Signature: signature,
+		Block:   marshalledAuthority,
+		NextKey: nextKey,
 	}
+	if alg != pb.PublicKey_Ed25519 {
+		signedBlock.Version = proto.Uint32(signatureVersionV1)
+	}
+
+	toSign, err := blockSignaturePayload(signedBlock, nil)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := signer.Sign(toSign)
+	if err != nil {
+		return nil, err
+	}
+	signedBlock.Signature = signature
 
 	proof := &pb.Proof{
 		Content: &pb.Proof_NextSecret{
-			NextSecret: nextPrivateKey.Seed(),
+			NextSecret: nextPrivateKey,
 		},
 	}
 
@@ -131,9 +145,10 @@ func newBiscuit(root ed25519.PrivateKey, baseSymbols *datalog.SymbolTable, autho
 	}
 
 	return &Biscuit{
-		authority: authority,
-		symbols:   symbols,
-		container: container,
+		authority:  authority,
+		symbols:    symbols,
+		publicKeys: publicKeys,
+		container:  container,
 	}, nil
 }
 
@@ -146,30 +161,43 @@ func New(rng io.Reader, root ed25519.PrivateKey, baseSymbols *datalog.SymbolTabl
 }
 
 func (b *Biscuit) CreateBlock() BlockBuilder {
-	return NewBlockBuilder(b.symbols.Clone())
+	return newBlockBuilderWithKeys(b.symbols.Clone(), b.publicKeys.Clone())
 }
 
 func (b *Biscuit) Append(rng io.Reader, block *Block) (*Biscuit, error) {
-	if b.container == nil {
+	return b.appendBlock(rng, block, nil, nil)
+}
+
+func (b *Biscuit) appendBlock(rng io.Reader, block *Block, rawPayload []byte, extSig *pb.ExternalSignature) (*Biscuit, error) {
+	if b == nil || b.container == nil {
+		return nil, errors.New("biscuit: append failed, token is sealed")
+	}
+	if block == nil || block.symbols == nil {
+		return nil, errors.New("biscuit: append failed, nil block")
+	}
+
+	nextSecret := b.container.Proof.GetNextSecret()
+	if nextSecret == nil {
 		return nil, errors.New("biscuit: append failed, token is sealed")
 	}
 
-	privateKey := b.container.Proof.GetNextSecret()
-	if privateKey == nil {
-		return nil, errors.New("biscuit: append failed, token is sealed")
+	lastBlock := b.lastSignedBlock()
+	alg := lastBlock.GetNextKey().GetAlgorithm()
+	signer, err := biscuitcrypto.NewSignerFromPB(alg, nextSecret)
+	if err != nil {
+		return nil, err
 	}
 
-	if len(privateKey) != 32 {
-		return nil, ErrInvalidKeySize
+	if extSig == nil {
+		if !b.symbols.IsDisjoint(block.symbols) {
+			return nil, ErrSymbolTableOverlap
+		}
+		if !b.publicKeys.IsDisjoint(block.publicKeys) {
+			return nil, ErrPublicKeyTableOverlap
+		}
 	}
 
-	privateKey = ed25519.NewKeyFromSeed(privateKey)
-
-	if !b.symbols.IsDisjoint(block.symbols) {
-		return nil, ErrSymbolTableOverlap
-	}
-
-	// clone biscuit fields and append new block
+	// Clone biscuit fields and append the new block.
 	authority := new(Block)
 	*authority = *b.authority
 
@@ -181,79 +209,107 @@ func (b *Biscuit) Append(rng io.Reader, block *Block) (*Biscuit, error) {
 	blocks[len(b.blocks)] = block
 
 	symbols := b.symbols.Clone()
-	symbols.Extend(block.symbols)
+	if extSig == nil {
+		symbols.Extend(block.symbols)
+	}
 
-	nextPublicKey, nextPrivateKey, _ := ed25519.GenerateKey(rng)
+	publicKeys := b.publicKeys.Clone()
+	if publicKeys == nil {
+		publicKeys = datalog.NewPublicKeyTable()
+	}
+	if extSig == nil {
+		publicKeys.Extend(block.publicKeys)
+	}
 
-	// serialize and sign the new block
-	protoBlock, err := tokenBlockToProtoBlock(block)
+	if rng == nil {
+		rng = rand.Reader
+	}
+	nextPublicKey, nextPrivateKey, err := biscuitcrypto.GenerateKey(alg, rng)
 	if err != nil {
 		return nil, err
 	}
-	marshalledBlock, err := proto.Marshal(protoBlock)
-	if err != nil {
-		return nil, err
+
+	marshalledBlock := rawPayload
+	if marshalledBlock == nil {
+		protoBlock, err := tokenBlockToProtoBlock(block)
+		if err != nil {
+			return nil, err
+		}
+		marshalledBlock, err = proto.Marshal(protoBlock)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	algorithm := pb.PublicKey_Ed25519
-	toSignAlgorithm := make([]byte, 4)
-	binary.LittleEndian.PutUint32(toSignAlgorithm[0:], uint32(pb.PublicKey_Ed25519))
-	toSign := append(marshalledBlock[:], toSignAlgorithm...)
-	toSign = append(toSign, nextPublicKey[:]...)
-
-	signature := ed25519.Sign(privateKey, toSign)
 	nextKey := &pb.PublicKey{
-		Algorithm: &algorithm,
+		Algorithm: &alg,
 		Key:       nextPublicKey,
 	}
-
 	signedBlock := &pb.SignedBlock{
-		Block:     marshalledBlock,
-		NextKey:   nextKey,
-		Signature: signature,
+		Block:             marshalledBlock,
+		NextKey:           nextKey,
+		ExternalSignature: extSig,
 	}
+	if extSig != nil || alg != pb.PublicKey_Ed25519 || lastBlock.GetVersion() == signatureVersionV1 {
+		signedBlock.Version = proto.Uint32(signatureVersionV1)
+	}
+
+	toSign, err := blockSignaturePayload(signedBlock, lastBlock)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := signer.Sign(toSign)
+	if err != nil {
+		return nil, err
+	}
+	signedBlock.Signature = signature
 
 	proof := &pb.Proof{
 		Content: &pb.Proof_NextSecret{
-			NextSecret: nextPrivateKey.Seed(),
+			NextSecret: nextPrivateKey,
 		},
 	}
 
-	// clone container and append new marshalled block and public key
 	container := &pb.Biscuit{
 		RootKeyId: b.container.RootKeyId,
 		Authority: b.container.Authority,
-		Blocks:    append([]*pb.SignedBlock{}, b.container.Blocks...),
+		Blocks:    append(slices.Clone(b.container.Blocks), signedBlock),
 		Proof:     proof,
 	}
 
-	container.Blocks = append(container.Blocks, signedBlock)
-
 	return &Biscuit{
-		authority: authority,
-		blocks:    blocks,
-		symbols:   symbols,
-		container: container,
+		authority:  authority,
+		blocks:     blocks,
+		symbols:    symbols,
+		publicKeys: publicKeys,
+		container:  container,
 	}, nil
 }
 
+func (b *Biscuit) lastSignedBlock() *pb.SignedBlock {
+	if len(b.container.Blocks) == 0 {
+		return b.container.Authority
+	}
+	return b.container.Blocks[len(b.container.Blocks)-1]
+}
+
 func (b *Biscuit) Seal(rng io.Reader) (*Biscuit, error) {
-	if b.container == nil {
+	if b == nil || b.container == nil {
 		return nil, errors.New("biscuit: token is already sealed")
 	}
 
-	privateKey := b.container.Proof.GetNextSecret()
-	if privateKey == nil {
+	nextSecret := b.container.Proof.GetNextSecret()
+	if nextSecret == nil {
 		return nil, errors.New("biscuit: token is already sealed")
 	}
 
-	if len(privateKey) != 32 {
-		return nil, ErrInvalidKeySize
+	lastBlock := b.lastSignedBlock()
+	alg := lastBlock.GetNextKey().GetAlgorithm()
+	signer, err := biscuitcrypto.NewSignerFromPB(alg, nextSecret)
+	if err != nil {
+		return nil, err
 	}
 
-	privateKey = ed25519.NewKeyFromSeed(privateKey)
-
-	// clone biscuit fields and append new block
 	authority := new(Block)
 	*authority = *b.authority
 
@@ -263,20 +319,10 @@ func (b *Biscuit) Seal(rng io.Reader) (*Biscuit, error) {
 		*blocks[i] = *oldBlock
 	}
 
-	var lastBlock *pb.SignedBlock
-	if len(b.blocks) == 0 {
-		lastBlock = b.container.Authority
-	} else {
-		lastBlock = b.container.Blocks[len(b.blocks)-1]
+	signature, err := signer.Sign(sealSignaturePayload(lastBlock))
+	if err != nil {
+		return nil, err
 	}
-
-	toSignAlgorithm := make([]byte, 4)
-	binary.LittleEndian.PutUint32(toSignAlgorithm[0:], uint32(lastBlock.NextKey.Algorithm.Number()))
-	toSign := append(lastBlock.Block[:], toSignAlgorithm...)
-	toSign = append(toSign, lastBlock.NextKey.Key[:]...)
-	toSign = append(toSign, lastBlock.Signature[:]...)
-
-	signature := ed25519.Sign(privateKey, toSign)
 
 	proof := &pb.Proof{
 		Content: &pb.Proof_FinalSignature{
@@ -284,21 +330,19 @@ func (b *Biscuit) Seal(rng io.Reader) (*Biscuit, error) {
 		},
 	}
 
-	// clone container and append new marshalled block and public key
 	container := &pb.Biscuit{
 		RootKeyId: b.container.RootKeyId,
 		Authority: b.container.Authority,
-		Blocks:    append([]*pb.SignedBlock{}, b.container.Blocks...),
+		Blocks:    slices.Clone(b.container.Blocks),
 		Proof:     proof,
 	}
 
-	symbols := b.symbols.Clone()
-
 	return &Biscuit{
-		authority: authority,
-		blocks:    blocks,
-		symbols:   symbols,
-		container: container,
+		authority:  authority,
+		blocks:     blocks,
+		symbols:    b.symbols.Clone(),
+		publicKeys: b.publicKeys.Clone(),
+		container:  container,
 	}, nil
 }
 
@@ -337,90 +381,67 @@ func WithRootPublicKeys(keysByID map[uint32]ed25519.PublicKey, defaultKey *ed255
 	}
 }
 
-func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption) (Authorizer, error) {
-	currentKey := root
-	if len(currentKey) != ed25519.PublicKeySize {
-		return nil, ErrInvalidKeySize
+func (b *Biscuit) authorizerWithVerifier(currentVerifier biscuitcrypto.Verifier, opts ...AuthorizerOption) (Authorizer, error) {
+	if b == nil || b.container == nil || b.container.Authority == nil {
+		return nil, errors.New("biscuit: missing authority block")
 	}
 
-	// for now we only support Ed25519
-	if *b.container.Authority.NextKey.Algorithm != pb.PublicKey_Ed25519 {
-		return nil, ErrUnsupportedAlgorithm
+	authBlock := b.container.Authority
+	if authBlock.ExternalSignature != nil {
+		return nil, errors.New("biscuit: authority block cannot have an external signature")
 	}
-
-	algorithm := make([]byte, 4)
-	binary.LittleEndian.PutUint32(algorithm[0:], uint32(b.container.Authority.NextKey.Algorithm.Number()))
-
-	toVerify := make([]byte, 0, len(b.container.Authority.Block)+len(algorithm)+len(b.container.Authority.NextKey.Key))
-	toVerify = append(toVerify, b.container.Authority.Block...)
-	toVerify = append(toVerify, algorithm...)
-	toVerify = append(toVerify, b.container.Authority.NextKey.Key...)
-
-	if ok := verifyEd25519(currentKey, toVerify, b.container.Authority.Signature); !ok {
+	toVerify, err := blockSignaturePayload(authBlock, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := currentVerifier.Verify(toVerify, authBlock.Signature); err != nil {
 		return nil, ErrInvalidSignature
 	}
 
-	currentKey = b.container.Authority.NextKey.Key
-	if len(currentKey) != 32 {
-		return nil, ErrInvalidKeySize
+	currentAlg := authBlock.GetNextKey().GetAlgorithm()
+	currentVerifier, err = biscuitcrypto.NewVerifierFromPB(currentAlg, authBlock.GetNextKey().GetKey())
+	if err != nil {
+		return nil, err
 	}
 
-	for _, block := range b.container.Blocks {
-		if *block.NextKey.Algorithm != pb.PublicKey_Ed25519 {
-			return nil, ErrUnsupportedAlgorithm
+	prev := authBlock
+	for i, block := range b.container.Blocks {
+		if block.ExternalSignature != nil && i < len(b.blocks) && b.blocks[i].version < minThirdPartyBlockVersion {
+			return nil, fmt.Errorf("biscuit: third-party blocks require block version >= %d, got %d", minThirdPartyBlockVersion, b.blocks[i].version)
+		}
+		if err := verifyExternalSignature(block, prev.Signature); err != nil {
+			return nil, err
 		}
 
-		algorithm := make([]byte, 4)
-		binary.LittleEndian.PutUint32(algorithm[0:], uint32(block.NextKey.Algorithm.Number()))
-		toVerify := make([]byte, 0, len(block.Block)+len(algorithm)+len(block.NextKey.Key))
-		toVerify = append(toVerify, block.Block...)
-		toVerify = append(toVerify, algorithm...)
-		toVerify = append(toVerify, block.NextKey.Key...)
-
-		if ok := verifyEd25519(currentKey, toVerify, block.Signature); !ok {
+		toVerify, err := blockSignaturePayload(block, prev)
+		if err != nil {
+			return nil, err
+		}
+		if err := currentVerifier.Verify(toVerify, block.Signature); err != nil {
 			return nil, ErrInvalidSignature
 		}
 
-		currentKey = block.NextKey.Key
-		if len(currentKey) != 32 {
-			return nil, ErrInvalidKeySize
+		currentAlg = block.GetNextKey().GetAlgorithm()
+		currentVerifier, err = biscuitcrypto.NewVerifierFromPB(currentAlg, block.GetNextKey().GetKey())
+		if err != nil {
+			return nil, err
 		}
+		prev = block
 	}
 
 	switch {
 	case b.container.Proof.GetNextSecret() != nil:
-		{
-			privateKey := b.container.Proof.GetNextSecret()
-			if len(privateKey) != ed25519.SeedSize {
-				return nil, ErrInvalidKeySize
-			}
-
-			publicKey := ed25519.NewKeyFromSeed(privateKey).Public()
-			if !bytes.Equal(currentKey, publicKey.(ed25519.PublicKey)) {
-				return nil, errors.New("biscuit: invalid last signature")
-			}
+		nextSigner, err := biscuitcrypto.NewSignerFromPB(currentAlg, b.container.Proof.GetNextSecret())
+		if err != nil {
+			return nil, err
+		}
+		if err := currentVerifier.Matches(nextSigner); err != nil {
+			return nil, errors.New("biscuit: invalid last signature")
 		}
 	case b.container.Proof.GetFinalSignature() != nil:
-		{
-			signature := b.container.Proof.GetFinalSignature()
-			var lastBlock *pb.SignedBlock
-			if len(b.blocks) == 0 {
-				lastBlock = b.container.Authority
-			} else {
-				lastBlock = b.container.Blocks[len(b.blocks)-1]
-			}
-
-			algorithm := make([]byte, 4)
-			binary.LittleEndian.PutUint32(algorithm[0:], uint32(lastBlock.NextKey.Algorithm.Number()))
-			toVerify := make([]byte, 0, len(lastBlock.Block)+len(algorithm)+len(lastBlock.NextKey.Key)+len(lastBlock.Signature))
-			toVerify = append(toVerify, lastBlock.Block...)
-			toVerify = append(toVerify, algorithm...)
-			toVerify = append(toVerify, lastBlock.NextKey.Key...)
-			toVerify = append(toVerify, lastBlock.Signature...)
-
-			if ok := verifyEd25519(currentKey, toVerify, signature); !ok {
-				return nil, errors.New("biscuit: invalid last signature")
-			}
+		lastBlock := b.lastSignedBlock()
+		if err := currentVerifier.Verify(sealSignaturePayload(lastBlock), b.container.Proof.GetFinalSignature()); err != nil {
+			return nil, errors.New("biscuit: invalid last signature")
 		}
 	default:
 		return nil, errors.New("biscuit: cannot find proof")
@@ -429,71 +450,14 @@ func (b *Biscuit) authorizerFor(root ed25519.PublicKey, opts ...AuthorizerOption
 	return NewVerifier(b, opts...)
 }
 
-// verifyEd25519 rejects what crypto/ed25519 rejects and also a public key or a
-// signature point R of small order, as biscuit-rust does (verify_strict of
-// ed25519-dalek). A point of small order needs no secret: every message has
-// a signature that verifies under a public key of small order.
-func verifyEd25519(publicKey ed25519.PublicKey, payload, signature []byte) bool {
-	if len(publicKey) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
-		return false
-	}
-	if ed25519SmallOrder(publicKey) || ed25519SmallOrder(signature[:32]) {
-		return false
-	}
-	return ed25519.Verify(publicKey, payload, signature)
-}
-
-// ed25519SmallOrderY are the encodings of the y coordinate of the eight
-// points of the curve whose order is 1, 2, 4 or 8, the last two being the
-// encodings of 0 and 1 that are not reduced: crypto/ed25519 and
-// ed25519-dalek both accept them.
-var ed25519SmallOrderY = [...][32]byte{
-	{},     // 0, order 4
-	{0x01}, // 1, order 1
-	{ // order 8
-		0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
-		0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
-	},
-	{ // order 8
-		0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
-		0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
-	},
-	{ // p-1, order 2
-		0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-	},
-	{ // p, which is 0
-		0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-	},
-	{ // p+1, which is 1
-		0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-	},
-}
-
-// ed25519SmallOrder reports whether the 32 bytes encode a point of small
-// order. The top bit is the sign of x and does not change the order.
-func ed25519SmallOrder(point []byte) bool {
-	if len(point) != 32 {
-		return false
-	}
-	var y [32]byte
-	copy(y[:], point)
-	y[31] &= 0x7f
-	for i := range ed25519SmallOrderY {
-		if y == ed25519SmallOrderY[i] {
-			return true
-		}
-	}
-	return false
-}
-
 // AuthorizerFor selects from the supplied source a root public key to use to verify the signatures
 // on the biscuit's blocks, returning an error satisfying errors.Is(err, ErrNoPublicKeyAvailable) if
 // no such public key is available. If the signatures are valid, it creates an [Authorizer], which
 // can then test the authorization policies and accept or refuse the request.
 func (b *Biscuit) AuthorizerFor(keySource PublickKeyByIDProjection, opts ...AuthorizerOption) (Authorizer, error) {
+	if b == nil || b.container == nil {
+		return nil, errors.New("biscuit: missing authority block")
+	}
 	if keySource == nil {
 		return nil, errors.New("root public key source must not be nil")
 	}
@@ -504,17 +468,25 @@ func (b *Biscuit) AuthorizerFor(keySource PublickKeyByIDProjection, opts ...Auth
 	if len(rootPublicKey) == 0 {
 		return nil, ErrNoPublicKeyAvailable
 	}
-	return b.authorizerFor(rootPublicKey, opts...)
+	return b.Authorizer(rootPublicKey, opts...)
 }
 
-// TODO: Add "Deprecated" note to the "(*Biscuit).Authorizer" method, recommending use of
-// "(*Biscuit).AuthorizerFor" instead. Wait until after we release the module with the latter
-// available, per https://go.dev/wiki/Deprecated.
-
-// Authorizer checks the signature and creates an [Authorizer]. The Authorizer can then test the
-// authorizaion policies and accept or refuse the request.
+// Authorizer checks the signature using an Ed25519 root public key and creates an [Authorizer].
 func (b *Biscuit) Authorizer(root ed25519.PublicKey, opts ...AuthorizerOption) (Authorizer, error) {
-	return b.authorizerFor(root, opts...)
+	if len(root) != ed25519.PublicKeySize {
+		return nil, ErrInvalidKeySize
+	}
+	return b.AuthorizerFrom(root, opts...)
+}
+
+// AuthorizerFrom checks the signature using any supported root public key
+// (ed25519.PublicKey, P-256 *ecdsa.PublicKey, or PublicKey) and creates an [Authorizer].
+func (b *Biscuit) AuthorizerFrom(root crypto.PublicKey, opts ...AuthorizerOption) (Authorizer, error) {
+	verifier, err := verifierFromPublicKey(root)
+	if err != nil {
+		return nil, err
+	}
+	return b.authorizerWithVerifier(verifier, opts...)
 }
 
 func (b *Biscuit) Checks() [][]datalog.Check {
@@ -530,7 +502,6 @@ func (b *Biscuit) GetContext() string {
 	if b == nil || b.authority == nil {
 		return ""
 	}
-
 	return b.authority.context
 }
 
@@ -554,9 +525,16 @@ func (b *Biscuit) GetBlockID(fact Fact) (int, error) {
 		}
 	}
 
-	for i, b := range b.blocks {
-		for _, f := range *b.facts {
-			if f.Equal(datalogFact) {
+	for i, blk := range b.blocks {
+		var blkFact datalog.Predicate
+		if blk.externalSignature != nil {
+			blkSyms := blk.symbols.Clone()
+			blkFact = fact.Predicate.convert(blkSyms)
+		} else {
+			blkFact = datalogFact
+		}
+		for _, f := range *blk.facts {
+			if f.Equal(blkFact) {
 				return i + 1, nil
 			}
 		}
@@ -564,40 +542,6 @@ func (b *Biscuit) GetBlockID(fact Fact) (int, error) {
 
 	return 0, ErrFactNotFound
 }
-
-/*
-// SHA256Sum returns a hash of `count` biscuit blocks + the authority block
-// along with their respective keys.
-func (b *Biscuit) SHA256Sum(count int) ([]byte, error) {
-	if count < 0 {
-		return nil, fmt.Errorf("biscuit: invalid count,  %d < 0 ", count)
-	}
-	if g, w := count, len(b.container.Blocks); g > w {
-		return nil, fmt.Errorf("biscuit: invalid count,  %d > %d", g, w)
-	}
-
-	h := sha256.New()
-	// write the authority block and the root key
-	if _, err := h.Write(b.container.Authority); err != nil {
-		return nil, err
-	}
-	if _, err := h.Write(b.container.Keys[0]); err != nil {
-		return nil, err
-	}
-
-	for _, block := range b.container.Blocks[:count] {
-		if _, err := h.Write(block); err != nil {
-			return nil, err
-		}
-	}
-	for _, key := range b.container.Keys[:count+1] { // +1 to skip the root key
-		if _, err := h.Write(key); err != nil {
-			return nil, err
-		}
-	}
-
-	return h.Sum(nil), nil
-}*/
 
 func (b *Biscuit) BlockCount() int {
 	return len(b.container.Blocks)
@@ -610,7 +554,11 @@ func (b *Biscuit) RootKeyID() *uint32 {
 func (b *Biscuit) String() string {
 	blocks := make([]string, len(b.blocks))
 	for i, block := range b.blocks {
-		blocks[i] = block.String(b.symbols)
+		syms := b.symbols
+		if block.externalSignature != nil {
+			syms = block.symbols
+		}
+		blocks[i] = block.String(syms)
 	}
 
 	return fmt.Sprintf(`
@@ -628,22 +576,16 @@ Biscuit {
 func (b *Biscuit) Code() []string {
 	blocks := make([]string, len(b.blocks))
 	for i, block := range b.blocks {
-		blocks[i] = block.Code(b.symbols)
+		syms := b.symbols
+		pks := b.publicKeys
+		if block.externalSignature != nil {
+			syms = block.symbols
+			pks = block.publicKeys
+		}
+		blocks[i] = block.codeWithKeys(syms, pks)
 	}
 	return blocks
 }
-
-/*
-func (b *Biscuit) checkRootKey(root ed25519.PublicKey) error {
-	if len(b.container.Keys) == 0 {
-		return ErrEmptyKeys
-	}
-	if !bytes.Equal(b.container.Keys[0], root.Bytes()) {
-		return ErrUnknownPublicKey
-	}
-
-	return nil
-}*/
 
 func (b *Biscuit) generateWorld(symbols *datalog.SymbolTable) (*datalog.World, error) {
 	world := datalog.NewWorld()
@@ -673,11 +615,37 @@ func (b *Biscuit) generateWorld(symbols *datalog.SymbolTable) (*datalog.World, e
 	return world, nil
 }
 
+// RevocationIds returns the revocation identifier(s) for each block in the
+// token. Per SPECIFICATIONS.md, all block signatures are returned first in
+// block order, followed by the malleated (r, n - s) form of any ECDSA P-256
+// block signature in block order.
 func (b *Biscuit) RevocationIds() [][]byte {
-	result := make([][]byte, 0, len(b.blocks)+1)
-	result = append(result, b.container.Authority.Signature)
+	if b == nil || b.container == nil || b.container.Authority == nil {
+		return nil
+	}
+	result := make([][]byte, 0, len(b.container.Blocks)+1)
+	result = append(result, slices.Clone(b.container.Authority.Signature))
 	for _, block := range b.container.Blocks {
-		result = append(result, block.Signature)
+		result = append(result, slices.Clone(block.Signature))
+	}
+
+	if alt, ok := malleatedP256Signature(b.container.Authority.Signature); ok {
+		result = append(result, alt)
+	}
+	prevAlg := b.container.Authority.GetNextKey().GetAlgorithm()
+	for _, block := range b.container.Blocks {
+		if prevAlg == pb.PublicKey_SECP256R1 {
+			if alt, ok := malleatedP256Signature(block.Signature); ok {
+				result = append(result, alt)
+			}
+		}
+		prevAlg = block.GetNextKey().GetAlgorithm()
 	}
 	return result
+}
+
+var ed25519SmallOrderY = biscuitcrypto.Ed25519SmallOrderY
+
+func verifyEd25519(publicKey ed25519.PublicKey, payload, signature []byte) bool {
+	return biscuitcrypto.VerifyEd25519(publicKey, payload, signature)
 }

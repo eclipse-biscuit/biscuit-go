@@ -4,15 +4,16 @@
 package biscuit
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
+	biscuitcrypto "github.com/eclipse-biscuit/biscuit-go/v2/internal/crypto"
 	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
-
-	//"github.com/eclipse-biscuit/biscuit-go/sig"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -26,20 +27,23 @@ type Builder interface {
 	AddAuthorityFact(fact Fact) error
 	AddAuthorityRule(rule Rule) error
 	AddAuthorityCheck(check Check) error
+	AddAuthorityScope(scope Scope)
 	SetContext(string)
 	Build() (*Biscuit, error)
 }
 
 type builderOptions struct {
 	rng       io.Reader
-	rootKey   ed25519.PrivateKey
+	rootKey   crypto.Signer
 	rootKeyID *uint32
 
 	symbolsStart int
 	symbols      *datalog.SymbolTable
+	publicKeys   *datalog.PublicKeyTable
 	facts        *datalog.FactSet
 	rules        []datalog.Rule
 	checks       []datalog.Check
+	scopes       []datalog.Scope
 	context      string
 }
 
@@ -62,10 +66,17 @@ func WithSymbols(symbols *datalog.SymbolTable) builderOption {
 }
 
 func NewBuilder(root ed25519.PrivateKey, opts ...builderOption) Builder {
+	return NewBuilderWithSigner(root, opts...)
+}
+
+// NewBuilderWithSigner creates a Builder backed by any supported crypto.Signer
+// (ed25519.PrivateKey or P-256 *ecdsa.PrivateKey).
+func NewBuilderWithSigner(root crypto.Signer, opts ...builderOption) Builder {
 	b := &builderOptions{
 		rootKey:      root,
 		symbols:      defaultSymbolTable.Clone(),
 		symbolsStart: defaultSymbolTable.Len(),
+		publicKeys:   datalog.NewPublicKeyTable(),
 		facts:        new(datalog.FactSet),
 	}
 
@@ -83,18 +94,18 @@ func (b *builderOptions) AddBlock(block ParsedBlock) error {
 		}
 	}
 	for _, r := range block.Rules {
-		err := b.AddAuthorityRule(r)
-		if err != nil {
+		if err := b.AddAuthorityRule(r); err != nil {
 			return err
 		}
 	}
 	for _, c := range block.Checks {
-		err := b.AddAuthorityCheck(c)
-		if err != nil {
+		if err := b.AddAuthorityCheck(c); err != nil {
 			return err
 		}
 	}
-
+	for _, s := range block.Scopes {
+		b.AddAuthorityScope(s)
+	}
 	return nil
 }
 
@@ -103,19 +114,22 @@ func (b *builderOptions) AddAuthorityFact(fact Fact) error {
 	if !b.facts.Insert(dlFact) {
 		return ErrDuplicateFact
 	}
-
 	return nil
 }
 
 func (b *builderOptions) AddAuthorityRule(rule Rule) error {
-	dlRule := rule.convert(b.symbols)
+	dlRule := rule.convertWithKeys(b.symbols, b.publicKeys)
 	b.rules = append(b.rules, dlRule)
 	return nil
 }
 
 func (b *builderOptions) AddAuthorityCheck(check Check) error {
-	b.checks = append(b.checks, check.convert(b.symbols))
+	b.checks = append(b.checks, check.convertWithKeys(b.symbols, b.publicKeys))
 	return nil
+}
+
+func (b *builderOptions) AddAuthorityScope(scope Scope) {
+	b.scopes = append(b.scopes, scope.convert(b.publicKeys))
 }
 
 func (b *builderOptions) SetContext(context string) {
@@ -124,11 +138,11 @@ func (b *builderOptions) SetContext(context string) {
 
 func (b *builderOptions) Build() (*Biscuit, error) {
 	opts := make([]biscuitOption, 0, 2)
-	if v := b.rng; v != nil {
+	if b.rng != nil {
 		opts = append(opts, WithRNG(b.rng))
 	}
-	if v := b.rootKeyID; v != nil {
-		opts = append(opts, WithRootKeyID(*v))
+	if b.rootKeyID != nil {
+		opts = append(opts, WithRootKeyID(*b.rootKeyID))
 	}
 	// Build does not change the builder, and the token does not share its
 	// content: Build can be called again, also after an error or after
@@ -137,18 +151,19 @@ func (b *builderOptions) Build() (*Biscuit, error) {
 	facts := slices.Clone(*b.facts)
 	rules := slices.Clone(b.rules)
 	checks := slices.Clone(b.checks)
-	return newBiscuit(
-		b.rootKey,
-		symbols,
-		&Block{
-			symbols: symbols.SplitOff(b.symbolsStart),
-			facts:   &facts,
-			rules:   rules,
-			checks:  checks,
-			context: b.context,
-			version: MaxSchemaVersion,
-		},
-		opts...)
+	scopes := slices.Clone(b.scopes)
+	publicKeys := b.publicKeys.Clone()
+	blk := &Block{
+		symbols:    symbols.SplitOff(b.symbolsStart),
+		facts:      &facts,
+		rules:      rules,
+		checks:     checks,
+		scopes:     scopes,
+		publicKeys: publicKeys,
+		context:    b.context,
+	}
+	blk.version = blockMinVersion(blk)
+	return newBiscuit(b.rootKey, symbols, blk, opts...)
 }
 
 type Unmarshaler struct {
@@ -165,17 +180,18 @@ func (u *Unmarshaler) Unmarshal(serialized []byte) (*Biscuit, error) {
 	}
 
 	symbols := u.Symbols.Clone()
+	publicKeys := datalog.NewPublicKeyTable()
 
 	container := new(pb.Biscuit)
 	if err := proto.Unmarshal(serialized, container); err != nil {
 		return nil, err
 	}
-
-	if len(container.Authority.NextKey.Key) != 32 {
-		return nil, ErrInvalidKeySize
+	if container.Authority == nil || container.Authority.NextKey == nil {
+		return nil, errors.New("biscuit: missing authority block")
 	}
-	if len(container.Authority.Signature) != 64 {
-		return nil, ErrInvalidSignatureSize
+
+	if err := checkSignedBlockFormat(container.Authority, container.Authority.NextKey.GetAlgorithm(), true); err != nil {
+		return nil, err
 	}
 
 	pbAuthority := new(pb.Block)
@@ -187,16 +203,20 @@ func (u *Unmarshaler) Unmarshal(serialized []byte) (*Biscuit, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	symbols.Extend(authority.symbols)
+	if !symbols.IsDisjoint(authority.symbols) {
+		return nil, ErrSymbolTableOverlap
+	}
+	*symbols = append(*symbols, *authority.symbols...)
+	publicKeys.Extend(authority.publicKeys)
 
 	blocks := make([]*Block, len(container.Blocks))
+	prevAlg := container.Authority.NextKey.GetAlgorithm()
 	for i, sb := range container.Blocks {
-		if len(sb.NextKey.Key) != 32 {
-			return nil, ErrInvalidKeySize
+		if sb == nil || sb.NextKey == nil {
+			return nil, errors.New("biscuit: missing signed block")
 		}
-		if len(sb.Signature) != 64 {
-			return nil, ErrInvalidSignatureSize
+		if err := checkSignedBlockFormat(sb, prevAlg, false); err != nil {
+			return nil, err
 		}
 
 		pbBlock := new(pb.Block)
@@ -208,31 +228,83 @@ func (u *Unmarshaler) Unmarshal(serialized []byte) (*Biscuit, error) {
 		if err != nil {
 			return nil, err
 		}
+
+		if sb.ExternalSignature != nil {
+			if block.version < minThirdPartyBlockVersion {
+				return nil, fmt.Errorf("biscuit: third-party blocks require block version >= %d, got %d", minThirdPartyBlockVersion, block.version)
+			}
+			if _, err := validateExternalSignatureFormat(sb); err != nil {
+				return nil, err
+			}
+			extPK, err := protoPublicKeyToTokenPublicKey(sb.ExternalSignature.GetPublicKey())
+			if err != nil {
+				return nil, err
+			}
+			block.externalSignature = sb.ExternalSignature
+			block.externalKey = &extPK
+		} else {
+			if !symbols.IsDisjoint(block.symbols) {
+				return nil, ErrSymbolTableOverlap
+			}
+			if !publicKeys.IsDisjoint(block.publicKeys) {
+				return nil, ErrPublicKeyTableOverlap
+			}
+			*symbols = append(*symbols, *block.symbols...)
+			publicKeys.Extend(block.publicKeys)
+		}
+
 		blocks[i] = block
-		symbols.Extend(blocks[i].symbols)
+		prevAlg = sb.NextKey.GetAlgorithm()
 	}
 
-	if err := checkProofFormat(container.Proof); err != nil {
+	if err := checkProofFormat(container.Proof, prevAlg); err != nil {
 		return nil, err
 	}
 
 	return &Biscuit{
-		authority: authority,
-		symbols:   symbols,
-		blocks:    blocks,
-		container: container,
+		authority:  authority,
+		symbols:    symbols,
+		publicKeys: publicKeys,
+		blocks:     blocks,
+		container:  container,
 	}, nil
 }
 
-func checkProofFormat(proof *pb.Proof) error {
+func checkSignedBlockFormat(sb *pb.SignedBlock, sigAlg pb.PublicKey_Algorithm, isAuthority bool) error {
+	if isAuthority && sb.ExternalSignature != nil {
+		return errors.New("biscuit: authority block cannot have an external signature")
+	}
+	nextAlg := sb.NextKey.GetAlgorithm()
+	if _, err := biscuitcrypto.NewVerifierFromPB(nextAlg, sb.NextKey.GetKey()); err != nil {
+		return err
+	}
+	if len(sb.Signature) == 0 {
+		return ErrInvalidSignatureSize
+	}
+	// For non-authority blocks, the signing algorithm is known from the previous block's NextKey.
+	// For the authority block, Ed25519 tokens without a v1 ECDSA key still use 64-byte signatures.
+	if (!isAuthority && sigAlg == pb.PublicKey_Ed25519) ||
+		(isAuthority && nextAlg == pb.PublicKey_Ed25519 && sb.GetVersion() == signatureVersionV0) {
+		if len(sb.Signature) != ed25519.SignatureSize {
+			return ErrInvalidSignatureSize
+		}
+	}
+	return nil
+}
+
+func checkProofFormat(proof *pb.Proof, lastAlg pb.PublicKey_Algorithm) error {
 	switch p := proof.GetContent().(type) {
 	case *pb.Proof_NextSecret:
-		if len(p.NextSecret) != ed25519.SeedSize {
-			return ErrInvalidKeySize
+		if _, err := biscuitcrypto.NewSignerFromPB(lastAlg, p.NextSecret); err != nil {
+			return err
 		}
 		return nil
 	case *pb.Proof_FinalSignature:
-		if len(p.FinalSignature) != ed25519.SignatureSize {
+		if lastAlg == pb.PublicKey_Ed25519 {
+			if len(p.FinalSignature) != ed25519.SignatureSize {
+				return ErrInvalidSignatureSize
+			}
+		} else if len(p.FinalSignature) == 0 {
 			return ErrInvalidSignatureSize
 		}
 		return nil
@@ -246,49 +318,61 @@ type BlockBuilder interface {
 	AddFact(fact Fact) error
 	AddRule(rule Rule) error
 	AddCheck(check Check) error
+	AddScope(scope Scope)
 	SetContext(string)
 	Build() *Block
 }
 
 type blockBuilder struct {
-	symbolsStart int
-	symbols      *datalog.SymbolTable
-	facts        *datalog.FactSet
-	rules        []datalog.Rule
-	checks       []datalog.Check
-	context      string
+	symbolsStart    int
+	symbols         *datalog.SymbolTable
+	publicKeysStart int
+	publicKeys      *datalog.PublicKeyTable
+	facts           *datalog.FactSet
+	rules           []datalog.Rule
+	checks          []datalog.Check
+	scopes          []datalog.Scope
+	context         string
 }
 
 var _ BlockBuilder = (*blockBuilder)(nil)
 
 func NewBlockBuilder(baseSymbols *datalog.SymbolTable) BlockBuilder {
+	return newBlockBuilderWithKeys(baseSymbols, datalog.NewPublicKeyTable())
+}
+
+func newBlockBuilderWithKeys(baseSymbols *datalog.SymbolTable, basePublicKeys *datalog.PublicKeyTable) BlockBuilder {
+	if basePublicKeys == nil {
+		basePublicKeys = datalog.NewPublicKeyTable()
+	}
 	return &blockBuilder{
-		symbolsStart: baseSymbols.Len(),
-		symbols:      baseSymbols.Clone(),
-		facts:        new(datalog.FactSet),
+		symbolsStart:    baseSymbols.Len(),
+		symbols:         baseSymbols.Clone(),
+		publicKeysStart: len(*basePublicKeys),
+		publicKeys:      basePublicKeys.Clone(),
+		facts:           new(datalog.FactSet),
 	}
 }
 
 func (b *blockBuilder) AddBlock(block ParsedBlock) error {
 	for _, f := range block.Facts {
-		err := b.AddFact(f)
-		if err != nil {
+		if err := b.AddFact(f); err != nil {
 			return err
 		}
 	}
 	for _, r := range block.Rules {
-		err := b.AddRule(r)
-		if err != nil {
+		if err := b.AddRule(r); err != nil {
 			return err
 		}
 	}
 	for _, c := range block.Checks {
-		err := b.AddCheck(c)
-		if err != nil {
+		if err := b.AddCheck(c); err != nil {
 			return err
 		}
 	}
-
+	for _, s := range block.Scopes {
+		b.AddScope(s)
+	}
 	return nil
 }
 
@@ -297,22 +381,23 @@ func (b *blockBuilder) AddFact(fact Fact) error {
 	if !b.facts.Insert(dlFact) {
 		return ErrDuplicateFact
 	}
-
 	return nil
 }
 
 func (b *blockBuilder) AddRule(rule Rule) error {
-	dlRule := rule.convert(b.symbols)
+	dlRule := rule.convertWithKeys(b.symbols, b.publicKeys)
 	b.rules = append(b.rules, dlRule)
-
 	return nil
 }
 
 func (b *blockBuilder) AddCheck(check Check) error {
-	dlCheck := check.convert(b.symbols)
+	dlCheck := check.convertWithKeys(b.symbols, b.publicKeys)
 	b.checks = append(b.checks, dlCheck)
-
 	return nil
+}
+
+func (b *blockBuilder) AddScope(scope Scope) {
+	b.scopes = append(b.scopes, scope.convert(b.publicKeys))
 }
 
 func (b *blockBuilder) SetContext(context string) {
@@ -323,6 +408,7 @@ func (b *blockBuilder) Build() *Block {
 	// Build does not change the builder: it can be called again, also
 	// after Append returned an error.
 	symbols := b.symbols.Clone().SplitOff(b.symbolsStart)
+	publicKeys := b.publicKeys.Clone().SplitOff(b.publicKeysStart)
 
 	facts := make(datalog.FactSet, len(*b.facts))
 	copy(facts, *b.facts)
@@ -333,12 +419,17 @@ func (b *blockBuilder) Build() *Block {
 	checks := make([]datalog.Check, len(b.checks))
 	copy(checks, b.checks)
 
-	return &Block{
-		symbols: symbols,
-		facts:   &facts,
-		rules:   rules,
-		checks:  checks,
-		context: b.context,
-		version: MaxSchemaVersion,
+	scopes := slices.Clone(b.scopes)
+
+	blk := &Block{
+		symbols:    symbols,
+		publicKeys: publicKeys,
+		facts:      &facts,
+		rules:      rules,
+		checks:     checks,
+		scopes:     scopes,
+		context:    b.context,
 	}
+	blk.version = blockMinVersion(blk)
+	return blk
 }

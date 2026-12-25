@@ -59,6 +59,21 @@ func tokenBlockToProtoBlock(input *Block) (*pb.Block, error) {
 		}
 	}
 
+	if len(input.scopes) > 0 {
+		pbScopes, err := tokenScopesToProtoScopes(input.scopes)
+		if err != nil {
+			return nil, err
+		}
+		out.Scope = pbScopes
+	}
+
+	if input.publicKeys != nil && len(*input.publicKeys) > 0 {
+		out.PublicKeys = make([]*pb.PublicKey, len(*input.publicKeys))
+		for i, pk := range *input.publicKeys {
+			out.PublicKeys[i] = tokenPublicKeyToProtoPublicKey(pk)
+		}
+	}
+
 	return out, nil
 }
 
@@ -86,6 +101,13 @@ func protoBlockToTokenBlock(input *pb.Block) (*Block, error) {
 	}
 
 	symbols := datalog.SymbolTable(input.Symbols)
+	for _, s := range input.Symbols {
+		for _, def := range datalog.DEFAULT_SYMBOLS {
+			if s == def {
+				return nil, ErrSymbolTableOverlap
+			}
+		}
+	}
 
 	var facts datalog.FactSet
 	var rules []datalog.Rule
@@ -106,47 +128,100 @@ func protoBlockToTokenBlock(input *pb.Block) (*Block, error) {
 		)
 	}
 
-	switch input.GetVersion() {
-	case 3:
-		facts = make(datalog.FactSet, len(input.Facts))
-		rules = make([]datalog.Rule, len(input.Rules))
-		checks = make([]datalog.Check, len(input.Checks))
+	facts = make(datalog.FactSet, len(input.Facts))
+	rules = make([]datalog.Rule, len(input.Rules))
+	checks = make([]datalog.Check, len(input.Checks))
 
-		for i, pbFact := range input.Facts {
-			f, err := protoFactToTokenFactV2(pbFact)
-			if err != nil {
-				return nil, err
-			}
-			facts[i] = *f
+	for i, pbFact := range input.Facts {
+		f, err := protoFactToTokenFactV2(pbFact)
+		if err != nil {
+			return nil, err
 		}
-
-		for i, pbRule := range input.Rules {
-			r, err := protoRuleToTokenRuleV2(pbRule)
-			if err != nil {
-				return nil, err
-			}
-			rules[i] = *r
-		}
-
-		for i, pbCheck := range input.Checks {
-			c, err := protoCheckToTokenCheckV2(pbCheck)
-			if err != nil {
-				return nil, err
-			}
-			checks[i] = *c
-		}
-	default:
-		return nil, fmt.Errorf("biscuit: failed to convert proto block to token block: unsupported version: %d", input.GetVersion())
+		facts[i] = *f
 	}
 
-	return &Block{
-		symbols: &symbols,
-		facts:   &facts,
-		rules:   rules,
-		checks:  checks,
-		context: input.GetContext(),
-		version: input.GetVersion(),
-	}, nil
+	for i, pbRule := range input.Rules {
+		r, err := protoRuleToTokenRuleV2(pbRule)
+		if err != nil {
+			return nil, err
+		}
+		rules[i] = *r
+	}
+
+	for i, pbCheck := range input.Checks {
+		c, err := protoCheckToTokenCheckV2(pbCheck)
+		if err != nil {
+			return nil, err
+		}
+		checks[i] = *c
+	}
+
+	scopes, err := protoScopesToTokenScopes(input.Scope)
+	if err != nil {
+		return nil, err
+	}
+
+	var publicKeys *datalog.PublicKeyTable
+	if len(input.PublicKeys) > 0 {
+		publicKeys = datalog.NewPublicKeyTable()
+		for _, pbPK := range input.PublicKeys {
+			pk, err := protoPublicKeyToTokenPublicKey(pbPK)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := publicKeys.Index(pk); exists {
+				return nil, ErrPublicKeyTableOverlap
+			}
+			*publicKeys = append(*publicKeys, pk)
+		}
+	}
+
+	block := &Block{
+		symbols:    &symbols,
+		facts:      &facts,
+		rules:      rules,
+		checks:     checks,
+		scopes:     scopes,
+		publicKeys: publicKeys,
+		context:    input.GetContext(),
+		version:    input.GetVersion(),
+	}
+	if err := checkBlockVersionFeatures(input, block); err != nil {
+		return nil, err
+	}
+	return block, nil
+}
+
+func checkBlockVersionFeatures(input *pb.Block, block *Block) error {
+	ver := block.version
+	if ver < 4 {
+		if len(input.Scope) > 0 {
+			return fmt.Errorf("biscuit: block version %d does not support scopes", ver)
+		}
+		for _, r := range input.Rules {
+			if len(r.GetScope()) > 0 {
+				return fmt.Errorf("biscuit: block version %d does not support scopes", ver)
+			}
+		}
+		for _, c := range input.Checks {
+			if c.Kind != nil {
+				return fmt.Errorf("biscuit: block version %d does not support check kinds", ver)
+			}
+			for _, q := range c.GetQueries() {
+				if len(q.GetScope()) > 0 {
+					return fmt.Errorf("biscuit: block version %d does not support scopes", ver)
+				}
+			}
+		}
+	}
+	if ver < 6 {
+		for _, c := range block.checks {
+			if c.Kind == datalog.CheckKindReject {
+				return fmt.Errorf("biscuit: block version %d does not support reject if", ver)
+			}
+		}
+	}
+	return nil
 }
 
 /*func tokenSignatureToProtoSignature(ts *sig.TokenSignature) *pb.Signature {

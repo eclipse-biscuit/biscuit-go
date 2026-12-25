@@ -190,7 +190,7 @@ func protoIDToTokenIDV2(input *pb.Term) (*datalog.Term, error) {
 			}
 			datalogSet = append(datalogSet, *datalogElt)
 		}
-		id = datalogSet
+		id = datalog.NewSet(datalogSet...)
 	default:
 		return nil, fmt.Errorf("biscuit: failed to convert proto ID to token ID: unsupported id type: %T", input.GetContent())
 	}
@@ -222,10 +222,16 @@ func tokenRuleToProtoRuleV2(input datalog.Rule) (*pb.Rule, error) {
 		return nil, err
 	}
 
+	pbScopes, err := tokenScopesToProtoScopes(input.Scopes)
+	if err != nil {
+		return nil, err
+	}
+
 	return &pb.Rule{
 		Head:        pbHead,
 		Body:        pbBody,
 		Expressions: pbExpressions,
+		Scope:       pbScopes,
 	}, nil
 }
 
@@ -255,10 +261,15 @@ func protoRuleToTokenRuleV2(input *pb.Rule) (*datalog.Rule, error) {
 	if err != nil {
 		return nil, err
 	}
+	scopes, err := protoScopesToTokenScopes(input.Scope)
+	if err != nil {
+		return nil, err
+	}
 	return &datalog.Rule{
 		Head:        *head,
 		Body:        body,
 		Expressions: expressions,
+		Scopes:      scopes,
 	}, nil
 }
 
@@ -458,9 +469,22 @@ func tokenCheckToProtoCheckV2(input datalog.Check) (*pb.Check, error) {
 		pbQueries[i] = q
 	}
 
-	return &pb.Check{
+	out := &pb.Check{
 		Queries: pbQueries,
-	}, nil
+	}
+	switch input.Kind {
+	case datalog.CheckKindOne:
+		// Omit default Kind to stay wire-compatible with v3 tokens.
+	case datalog.CheckKindAll:
+		kind := pb.Check_All
+		out.Kind = &kind
+	case datalog.CheckKindReject:
+		kind := pb.Check_Reject
+		out.Kind = &kind
+	default:
+		return nil, fmt.Errorf("biscuit: unsupported check kind: %d", input.Kind)
+	}
+	return out, nil
 }
 
 func protoCheckToTokenCheckV2(input *pb.Check) (*datalog.Check, error) {
@@ -476,7 +500,89 @@ func protoCheckToTokenCheckV2(input *pb.Check) (*datalog.Check, error) {
 		queries[i] = *q
 	}
 
+	var kind datalog.CheckKind
+	switch input.GetKind() {
+	case pb.Check_One:
+		kind = datalog.CheckKindOne
+	case pb.Check_All:
+		kind = datalog.CheckKindAll
+	case pb.Check_Reject:
+		kind = datalog.CheckKindReject
+	default:
+		return nil, fmt.Errorf("biscuit: unsupported proto Check kind: %v", input.GetKind())
+	}
+
 	return &datalog.Check{
+		Kind:    kind,
 		Queries: queries,
+	}, nil
+}
+
+func tokenScopesToProtoScopes(scopes []datalog.Scope) ([]*pb.Scope, error) {
+	if len(scopes) == 0 {
+		return nil, nil
+	}
+	out := make([]*pb.Scope, len(scopes))
+	for i, s := range scopes {
+		switch s.Type {
+		case datalog.ScopeAuthority:
+			out[i] = &pb.Scope{Content: &pb.Scope_ScopeType_{ScopeType: pb.Scope_Authority}}
+		case datalog.ScopePrevious:
+			out[i] = &pb.Scope{Content: &pb.Scope_ScopeType_{ScopeType: pb.Scope_Previous}}
+		case datalog.ScopePublicKey:
+			out[i] = &pb.Scope{Content: &pb.Scope_PublicKey{PublicKey: int64(s.PublicKeyTableIndex)}}
+		default:
+			return nil, fmt.Errorf("biscuit: unsupported scope type: %d", s.Type)
+		}
+	}
+	return out, nil
+}
+
+func protoScopesToTokenScopes(pbScopes []*pb.Scope) ([]datalog.Scope, error) {
+	if len(pbScopes) == 0 {
+		return nil, nil
+	}
+	out := make([]datalog.Scope, len(pbScopes))
+	for i, s := range pbScopes {
+		if s == nil {
+			return nil, errors.New("biscuit: nil proto Scope")
+		}
+		switch c := s.GetContent().(type) {
+		case *pb.Scope_ScopeType_:
+			switch c.ScopeType {
+			case pb.Scope_Authority:
+				out[i] = datalog.Scope{Type: datalog.ScopeAuthority}
+			case pb.Scope_Previous:
+				out[i] = datalog.Scope{Type: datalog.ScopePrevious}
+			default:
+				return nil, fmt.Errorf("biscuit: unsupported proto ScopeType: %v", c.ScopeType)
+			}
+		case *pb.Scope_PublicKey:
+			if c.PublicKey < 0 {
+				return nil, fmt.Errorf("biscuit: negative public key scope index: %d", c.PublicKey)
+			}
+			out[i] = datalog.Scope{Type: datalog.ScopePublicKey, PublicKeyTableIndex: uint64(c.PublicKey)}
+		default:
+			return nil, fmt.Errorf("biscuit: unsupported proto Scope content: %T", s.GetContent())
+		}
+	}
+	return out, nil
+}
+
+func tokenPublicKeyToProtoPublicKey(pk datalog.PublicKey) *pb.PublicKey {
+	alg := pk.Algorithm
+	return &pb.PublicKey{
+		Algorithm: &alg,
+		Key:       append([]byte(nil), pk.Key...),
+	}
+}
+
+func protoPublicKeyToTokenPublicKey(pbPK *pb.PublicKey) (datalog.PublicKey, error) {
+	if pbPK == nil || pbPK.Algorithm == nil {
+		return datalog.PublicKey{}, errors.New("biscuit: nil proto PublicKey")
+	}
+	return datalog.PublicKey{
+		Algorithm: pbPK.GetAlgorithm(),
+		Key:       append([]byte(nil), pbPK.GetKey()...),
 	}, nil
 }

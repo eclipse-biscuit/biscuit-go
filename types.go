@@ -11,25 +11,78 @@ import (
 	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
+	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
 )
 
-const MinSchemaVersion uint32 = 3
-const MaxSchemaVersion uint32 = 3
+const (
+	MinSchemaVersion          uint32 = 3
+	MaxSchemaVersion          uint32 = 3
+	minThirdPartyBlockVersion uint32 = 5
+)
 
 // defaultSymbolTable predefines some symbols available in every implementation, to avoid
 // transmitting them with every token
 var defaultSymbolTable = &datalog.SymbolTable{}
 
 type Block struct {
-	symbols *datalog.SymbolTable
-	facts   *datalog.FactSet
-	rules   []datalog.Rule
-	checks  []datalog.Check
-	context string
-	version uint32
+	symbols           *datalog.SymbolTable
+	facts             *datalog.FactSet
+	rules             []datalog.Rule
+	checks            []datalog.Check
+	scopes            []datalog.Scope
+	publicKeys        *datalog.PublicKeyTable
+	externalKey       *datalog.PublicKey
+	externalSignature *pb.ExternalSignature
+	context           string
+	version           uint32
+}
+
+func ruleMinVersion(r datalog.Rule) uint32 {
+	ver := MinSchemaVersion
+	if len(r.Scopes) > 0 {
+		ver = max(ver, 4)
+	}
+	return ver
+}
+
+func checkMinVersion(c datalog.Check) uint32 {
+	ver := MinSchemaVersion
+	switch c.Kind {
+	case datalog.CheckKindAll:
+		ver = max(ver, 4)
+	case datalog.CheckKindReject:
+		ver = max(ver, 6)
+	}
+	for _, q := range c.Queries {
+		ver = max(ver, ruleMinVersion(q))
+	}
+	return ver
+}
+
+// blockMinVersion returns the lowest schema version that supports all
+// features present in b.
+func blockMinVersion(b *Block) uint32 {
+	ver := MinSchemaVersion
+	if len(b.scopes) > 0 {
+		ver = max(ver, 4)
+	}
+	for _, r := range b.rules {
+		ver = max(ver, ruleMinVersion(r))
+	}
+	for _, c := range b.checks {
+		ver = max(ver, checkMinVersion(c))
+	}
+	if b.externalSignature != nil || b.externalKey != nil {
+		ver = max(ver, minThirdPartyBlockVersion)
+	}
+	return ver
 }
 
 func (b *Block) Code(symbols *datalog.SymbolTable) string {
+	return b.codeWithKeys(symbols, b.publicKeys)
+}
+
+func (b *Block) codeWithKeys(symbols *datalog.SymbolTable, publicKeys *datalog.PublicKeyTable) string {
 	debug := &datalog.SymbolDebugger{
 		SymbolTable: symbols,
 	}
@@ -39,12 +92,12 @@ func (b *Block) Code(symbols *datalog.SymbolTable) string {
 	}
 	rules := make([]string, len(b.rules))
 	for i, r := range b.rules {
-		rules[i] = debug.Rule(r)
+		rules[i] = debug.RuleWithKeys(r, publicKeys)
 	}
 
 	checks := make([]string, len(b.checks))
 	for i, c := range b.checks {
-		checks[i] = debug.Check(c)
+		checks[i] = debug.CheckWithKeys(c, publicKeys)
 	}
 
 	return fmt.Sprintf(`Block {
@@ -109,6 +162,7 @@ type ParsedBlock struct {
 	Facts  FactSet
 	Rules  []Rule
 	Checks []Check
+	Scopes []Scope
 }
 
 type ParsedAuthorizer struct {
@@ -140,7 +194,19 @@ func fromDatalogFact(symbols *datalog.SymbolTable, f datalog.Fact) (*Fact, error
 	}, nil
 }
 
+func lookupSymbol(symbols *datalog.SymbolTable, index uint64) (string, error) {
+	s, ok := symbols.Lookup(index)
+	if !ok {
+		return "", fmt.Errorf("%w: %d", datalog.ErrUnknownSymbol, index)
+	}
+	return s, nil
+}
+
 func fromDatalogPredicate(symbols *datalog.SymbolTable, p datalog.Predicate) (*Predicate, error) {
+	name, err := lookupSymbol(symbols, uint64(p.Name))
+	if err != nil {
+		return nil, err
+	}
 	terms := make([]Term, 0, len(p.Terms))
 	for _, id := range p.Terms {
 		a, err := fromDatalogID(symbols, id)
@@ -151,7 +217,7 @@ func fromDatalogPredicate(symbols *datalog.SymbolTable, p datalog.Predicate) (*P
 	}
 
 	return &Predicate{
-		Name: symbols.Str(p.Name),
+		Name: name,
 		IDs:  terms,
 	}, nil
 }
@@ -160,11 +226,19 @@ func fromDatalogID(symbols *datalog.SymbolTable, id datalog.Term) (Term, error) 
 	var a Term
 	switch id.Type() {
 	case datalog.TermTypeVariable:
-		a = Variable(symbols.Str(datalog.String(id.(datalog.Variable))))
+		name, err := lookupSymbol(symbols, uint64(id.(datalog.Variable)))
+		if err != nil {
+			return nil, err
+		}
+		a = Variable(name)
 	case datalog.TermTypeInteger:
 		a = Integer(id.(datalog.Integer))
 	case datalog.TermTypeString:
-		a = String(symbols.Str(id.(datalog.String)))
+		name, err := lookupSymbol(symbols, uint64(id.(datalog.String)))
+		if err != nil {
+			return nil, err
+		}
+		a = String(name)
 	case datalog.TermTypeDate:
 		a = Date(time.Unix(int64(id.(datalog.Date)), 0))
 	case datalog.TermTypeBytes:
@@ -193,9 +267,14 @@ type Rule struct {
 	Head        Predicate
 	Body        []Predicate
 	Expressions []Expression
+	Scopes      []Scope
 }
 
 func (r Rule) convert(symbols *datalog.SymbolTable) datalog.Rule {
+	return r.convertWithKeys(symbols, nil)
+}
+
+func (r Rule) convertWithKeys(symbols *datalog.SymbolTable, publicKeys *datalog.PublicKeyTable) datalog.Rule {
 	dlBody := make([]datalog.Predicate, len(r.Body))
 	for i, p := range r.Body {
 		dlBody[i] = p.convert(symbols)
@@ -209,20 +288,21 @@ func (r Rule) convert(symbols *datalog.SymbolTable) datalog.Rule {
 		Head:        r.Head.convert(symbols),
 		Body:        dlBody,
 		Expressions: dlExpressions,
+		Scopes:      convertScopes(r.Scopes, publicKeys),
 	}
 }
 
-func fromDatalogRule(symbols *datalog.SymbolTable, dlRule datalog.Rule) (*Rule, error) {
+func fromDatalogRuleWithKeys(symbols *datalog.SymbolTable, publicKeys *datalog.PublicKeyTable, dlRule datalog.Rule) (*Rule, error) {
 	head, err := fromDatalogPredicate(symbols, dlRule.Head)
 	if err != nil {
-		return nil, fmt.Errorf("failed to convert datalog rule head: %v", err)
+		return nil, fmt.Errorf("failed to convert datalog rule head: %w", err)
 	}
 
 	body := make([]Predicate, len(dlRule.Body))
 	for i, dlPred := range dlRule.Body {
 		pred, err := fromDatalogPredicate(symbols, dlPred)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert datalog rule body: %v", err)
+			return nil, fmt.Errorf("failed to convert datalog rule body: %w", err)
 		}
 		body[i] = *pred
 	}
@@ -231,15 +311,21 @@ func fromDatalogRule(symbols *datalog.SymbolTable, dlRule datalog.Rule) (*Rule, 
 	for i, dlExpr := range dlRule.Expressions {
 		expr, err := fromDatalogExpression(symbols, dlExpr)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert datalog rule expression: %v", err)
+			return nil, fmt.Errorf("failed to convert datalog rule expression: %w", err)
 		}
 		expressions[i] = expr
+	}
+
+	scopes, err := fromDatalogScopes(publicKeys, dlRule.Scopes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert datalog rule scopes: %w", err)
 	}
 
 	return &Rule{
 		Head:        *head,
 		Body:        body,
 		Expressions: expressions,
+		Scopes:      scopes,
 	}, nil
 }
 
@@ -308,7 +394,7 @@ func (v Value) convert(symbols *datalog.SymbolTable) datalog.Op {
 func fromDatalogValueOp(symbols *datalog.SymbolTable, dlValue datalog.Value) (Op, error) {
 	term, err := fromDatalogID(symbols, dlValue.ID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to convert datalog expression value: %v", err)
+		return nil, fmt.Errorf("failed to convert datalog expression value: %w", err)
 	}
 	return Value{Term: term}, nil
 }
@@ -464,24 +550,26 @@ func fromDatalogBinaryOp(symbols *datalog.SymbolTable, dbBinary datalog.BinaryOp
 }
 
 type Check struct {
+	Kind    CheckKind
 	Queries []Rule
 }
 
-func (c Check) convert(symbols *datalog.SymbolTable) datalog.Check {
+func (c Check) convertWithKeys(symbols *datalog.SymbolTable, publicKeys *datalog.PublicKeyTable) datalog.Check {
 	queries := make([]datalog.Rule, len(c.Queries))
 	for i, q := range c.Queries {
-		queries[i] = q.convert(symbols)
+		queries[i] = q.convertWithKeys(symbols, publicKeys)
 	}
 
 	return datalog.Check{
+		Kind:    c.Kind,
 		Queries: queries,
 	}
 }
 
-func fromDatalogCheck(symbols *datalog.SymbolTable, dlCheck datalog.Check) (*Check, error) {
+func fromDatalogCheckWithKeys(symbols *datalog.SymbolTable, publicKeys *datalog.PublicKeyTable, dlCheck datalog.Check) (*Check, error) {
 	queries := make([]Rule, len(dlCheck.Queries))
 	for i, q := range dlCheck.Queries {
-		query, err := fromDatalogRule(symbols, q)
+		query, err := fromDatalogRuleWithKeys(symbols, publicKeys, q)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert datalog check query: %w", err)
 		}
@@ -489,6 +577,7 @@ func fromDatalogCheck(symbols *datalog.SymbolTable, dlCheck datalog.Check) (*Che
 	}
 
 	return &Check{
+		Kind:    dlCheck.Kind,
 		Queries: queries,
 	}, nil
 }
@@ -588,11 +677,11 @@ type Set []Term
 
 func (a Set) Type() TermType { return TermTypeSet }
 func (a Set) convert(symbols *datalog.SymbolTable) datalog.Term {
-	datalogSet := make(datalog.Set, 0, len(a))
+	datalogSet := make([]datalog.Term, 0, len(a))
 	for _, e := range a {
 		datalogSet = append(datalogSet, e.convert(symbols))
 	}
-	return datalogSet
+	return datalog.NewSet(datalogSet...)
 }
 func (a Set) String() string {
 	elts := make([]string, 0, len(a))
