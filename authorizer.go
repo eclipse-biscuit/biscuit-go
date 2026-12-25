@@ -56,6 +56,7 @@ type Authorizer interface {
 
 type authorizer struct {
 	biscuit     *Biscuit
+	worldOpts   []datalog.WorldOption
 	baseWorld   *datalog.World
 	world       *datalog.World
 	baseSymbols *datalog.SymbolTable
@@ -76,16 +77,80 @@ var _ Authorizer = (*authorizer)(nil)
 
 type AuthorizerOption func(w *authorizer)
 
+// ExternFunc implements a host-provided extern:: function on an Authorizer.
+// right is nil for unary calls (`$x.extern::name()`).
+type ExternFunc func(left, right Term) (Term, error)
+
 func WithWorldOptions(opts ...datalog.WorldOption) AuthorizerOption {
 	return func(a *authorizer) {
-		a.baseWorld = datalog.NewWorld(opts...)
+		a.worldOpts = append(a.worldOpts, opts...)
 	}
+}
+
+// WithExternFuncs registers host extern:: functions on the Authorizer.
+func WithExternFuncs(funcs map[string]ExternFunc) AuthorizerOption {
+	dlFuncs := make(datalog.ExternFuncs, len(funcs))
+	for name, fn := range funcs {
+		if fn == nil {
+			dlFuncs[name] = nil
+			continue
+		}
+		f := fn
+		dlFuncs[name] = func(syms *datalog.SymbolTable, left, right datalog.Term) (datalog.Term, error) {
+			l, err := fromDatalogID(syms, left)
+			if err != nil {
+				return nil, err
+			}
+			var r Term
+			if right != nil {
+				r, err = fromDatalogID(syms, right)
+				if err != nil {
+					return nil, err
+				}
+			}
+			out, err := f(l, r)
+			if err != nil {
+				return nil, err
+			}
+			if hasNilTerm(out) {
+				return nil, errors.New("biscuit: extern function returned nil term")
+			}
+			return out.convert(syms), nil
+		}
+	}
+	return WithWorldOptions(datalog.WithExternFuncs(dlFuncs))
+}
+
+func hasNilTerm(t Term) bool {
+	if t == nil {
+		return true
+	}
+	switch v := t.(type) {
+	case Set:
+		for _, e := range v {
+			if hasNilTerm(e) {
+				return true
+			}
+		}
+	case Array:
+		for _, e := range v {
+			if hasNilTerm(e) {
+				return true
+			}
+		}
+	case Map:
+		for _, e := range v {
+			if hasNilTerm(e.Key) || hasNilTerm(e.Value) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func NewVerifier(b *Biscuit, opts ...AuthorizerOption) (Authorizer, error) {
 	a := &authorizer{
 		biscuit:     b,
-		baseWorld:   datalog.NewWorld(),
 		baseSymbols: defaultSymbolTable.Clone(),
 		publicKeys:  datalog.NewPublicKeyTable(),
 		checks:      []Check{},
@@ -96,6 +161,7 @@ func NewVerifier(b *Biscuit, opts ...AuthorizerOption) (Authorizer, error) {
 		opt(a)
 	}
 
+	a.baseWorld = datalog.NewWorld(a.worldOpts...)
 	a.world = a.baseWorld.Clone()
 	a.symbols = a.baseSymbols.Clone()
 

@@ -123,12 +123,6 @@ type Validation struct {
 }
 
 func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
-	// Samples that require v3.1-v3.3 features planned for Phase 2 (operators,
-	// null, heterogeneous equality, closures, arrays/maps, extern::, string escapes).
-	switch c.Filename {
-	case "test035_ffi.bc":
-		t.SkipNow()
-	}
 	for _, b := range c.Token {
 		if b.Version > biscuit.MaxSchemaVersion {
 			t.SkipNow()
@@ -198,7 +192,28 @@ func CompareResult(root_key ed25519.PublicKey, filename string, token biscuit.Bi
 	p := parser.New()
 	authorizer_code, err := p.Authorizer(v.AuthorizerCode, nil)
 	require.NoError(t, err)
-	authorizer, err := token.Authorizer(root_key, biscuit.WithWorldOptions(datalog.WithMaxDuration(time.Second)))
+	opts := []biscuit.AuthorizerOption{
+		biscuit.WithWorldOptions(datalog.WithMaxDuration(time.Second)),
+	}
+	if filename == "test035_ffi.bc" {
+		opts = append(opts, biscuit.WithExternFuncs(map[string]biscuit.ExternFunc{
+			"test": func(left, right biscuit.Term) (biscuit.Term, error) {
+				if right == nil {
+					if b, ok := left.(biscuit.Bool); ok {
+						return b, nil
+					}
+					return biscuit.Bool(false), nil
+				}
+				ls, lok := left.(biscuit.String)
+				rs, rok := right.(biscuit.String)
+				if lok && rok && ls == rs {
+					return biscuit.String("equal strings"), nil
+				}
+				return biscuit.String("different"), nil
+			},
+		}))
+	}
+	authorizer, err := token.Authorizer(root_key, opts...)
 
 	if err != nil {
 		CompareError(err, v.Result.Err, t)

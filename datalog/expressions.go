@@ -51,10 +51,15 @@ func (s *evalStack) pop() (evalItem, error) {
 }
 
 func (e *Expression) Evaluate(values map[Variable]*Term, symbols *SymbolTable) (Term, error) {
-	return e.evaluate(values, symbols, nil)
+	return e.evaluate(values, symbols, nil, nil)
 }
 
-func (e *Expression) evaluate(values map[Variable]*Term, symbols *SymbolTable, budget *runBudget) (Term, error) {
+// EvaluateWith evaluates e with registered host extern:: functions.
+func (e *Expression) EvaluateWith(values map[Variable]*Term, symbols *SymbolTable, externs ExternFuncs) (Term, error) {
+	return e.evaluate(values, symbols, externs, nil)
+}
+
+func (e *Expression) evaluate(values map[Variable]*Term, symbols *SymbolTable, externs ExternFuncs, budget *runBudget) (Term, error) {
 	s := &evalStack{}
 
 	for _, op := range *e {
@@ -90,7 +95,13 @@ func (e *Expression) evaluate(values map[Variable]*Term, symbols *SymbolTable, b
 			if v.closure != nil {
 				return nil, fmt.Errorf("datalog: expressions: unexpected closure operand for unary op")
 			}
-			res, err := op.(UnaryOp).Eval(v.term, symbols)
+			uop := op.(UnaryOp)
+			var res Term
+			if ffi, ok := uop.UnaryOpFunc.(Ffi); ok {
+				res, err = externs.call(symbols, ffi.Name, v.term, nil)
+			} else {
+				res, err = uop.Eval(v.term, symbols)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: unary eval failed: %w", err)
 			}
@@ -106,7 +117,7 @@ func (e *Expression) evaluate(values map[Variable]*Term, symbols *SymbolTable, b
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: failed to pop binary left value: %w", err)
 			}
-			res, err := evalBinaryItem(op.(BinaryOp), left, right, values, symbols, budget)
+			res, err := evalBinaryItem(op.(BinaryOp), left, right, values, symbols, externs, budget)
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: binary eval failed: %w", err)
 			}
@@ -131,7 +142,7 @@ func (e *Expression) evaluate(values map[Variable]*Term, symbols *SymbolTable, b
 	return top.term, nil
 }
 
-func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term, symbols *SymbolTable, budget *runBudget) (Term, error) {
+func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term, symbols *SymbolTable, externs ExternFuncs, budget *runBudget) (Term, error) {
 	switch op.BinaryOpFunc.Type() {
 	case BinaryLazyAnd, BinaryLazyOr:
 		isAnd := op.BinaryOpFunc.Type() == BinaryLazyAnd
@@ -149,7 +160,7 @@ func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term
 		if bool(b) != isAnd {
 			return b, nil
 		}
-		res, err := right.closure.Ops.evaluate(values, symbols, budget)
+		res, err := right.closure.Ops.evaluate(values, symbols, externs, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -163,7 +174,7 @@ func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term
 		if left.closure == nil || len(left.closure.Params) != 0 || right.closure != nil {
 			return nil, errors.New("datalog: TryOr requires 0-param closure left and value right")
 		}
-		res, err := left.closure.Ops.evaluate(values, symbols, budget)
+		res, err := left.closure.Ops.evaluate(values, symbols, externs, budget)
 		if err != nil {
 			if errors.Is(err, ErrWorldRunLimitTimeout) {
 				return nil, err
@@ -203,7 +214,7 @@ func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term
 		for _, elt := range elems {
 			e := elt
 			child[param] = &e
-			res, err := right.closure.Ops.evaluate(child, symbols, budget)
+			res, err := right.closure.Ops.evaluate(child, symbols, externs, budget)
 			if err != nil {
 				return nil, err
 			}
@@ -223,6 +234,9 @@ func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term
 
 	if left.closure != nil || right.closure != nil {
 		return nil, errors.New("datalog: unexpected closure operand")
+	}
+	if ffi, ok := op.BinaryOpFunc.(FfiBinary); ok {
+		return externs.call(symbols, ffi.Name, left.term, right.term)
 	}
 	return op.Eval(left.term, right.term, symbols)
 }
@@ -257,7 +271,13 @@ func (e *Expression) Print(symbols *SymbolTable) string {
 			if err != nil {
 				return "<invalid expression: unary operation failed to pop value>"
 			}
-			res := op.(UnaryOp).Print(v)
+			uop := op.(UnaryOp)
+			var res string
+			if ffi, ok := uop.UnaryOpFunc.(Ffi); ok {
+				res = fmt.Sprintf("%s.extern::%s()", v, symbols.Str(ffi.Name))
+			} else {
+				res = uop.Print(v)
+			}
 			err = s.Push(res)
 			if err != nil {
 				return "<invalid expression: stack overflow>"
@@ -271,7 +291,13 @@ func (e *Expression) Print(symbols *SymbolTable) string {
 			if err != nil {
 				return "<invalid expression: binary operation failed to pop left value>"
 			}
-			res := op.(BinaryOp).Print(left, right)
+			bop := op.(BinaryOp)
+			var res string
+			if ffi, ok := bop.BinaryOpFunc.(FfiBinary); ok {
+				res = fmt.Sprintf("%s.extern::%s(%s)", left, symbols.Str(ffi.Name), right)
+			} else {
+				res = bop.Print(left, right)
+			}
 			err = s.Push(res)
 			if err != nil {
 				return "<invalid expression: stack overflow>"
@@ -359,6 +385,7 @@ const (
 	UnaryParens
 	UnaryLength
 	UnaryTypeOf
+	UnaryFfi
 )
 
 // Negate returns the negation of a value.
@@ -573,6 +600,7 @@ const (
 	BinaryAny
 	BinaryTryOr
 	BinaryGet
+	BinaryFfi
 )
 
 // LessThan returns true when left is less than right.
