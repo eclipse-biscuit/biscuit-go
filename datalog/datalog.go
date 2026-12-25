@@ -558,6 +558,12 @@ func (w *World) now() time.Time {
 // generated facts, as in biscuit-rust: a world that is already complete is
 // not an error, however many facts it has.
 func (w *World) Run(syms *SymbolTable) error {
+	for _, sr := range w.rules {
+		if err := sr.rule.ValidateVariables(); err != nil {
+			return err
+		}
+	}
+
 	deadline := w.now().Add(w.runLimits.maxDuration)
 	w.deadline = deadline
 	w.timed = true

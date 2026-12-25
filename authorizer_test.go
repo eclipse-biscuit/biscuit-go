@@ -284,7 +284,7 @@ func TestVerifierSerializeLoad(t *testing.T) {
 	require.NoError(t, v2.LoadPolicies(s))
 
 	require.Equal(t, v1.(*authorizer).world.Facts(), v2.(*authorizer).world.Facts())
-	require.Equal(t, v1.(*authorizer).world.Rules(), v2.(*authorizer).world.Rules())
+	require.Equal(t, v1.(*authorizer).rules, v2.(*authorizer).rules)
 	require.Equal(t, v1.(*authorizer).checks, v2.(*authorizer).checks)
 	require.Equal(t, v1.(*authorizer).policies, v2.(*authorizer).policies)
 }

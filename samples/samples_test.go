@@ -12,8 +12,10 @@ import (
 	"os"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
+	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 	"github.com/stretchr/testify/require"
 )
@@ -187,7 +189,7 @@ func CompareResult(root_key ed25519.PublicKey, filename string, token biscuit.Bi
 	p := parser.New()
 	authorizer_code, err := p.Authorizer(v.AuthorizerCode, nil)
 	require.NoError(t, err)
-	authorizer, err := token.Authorizer(root_key)
+	authorizer, err := token.Authorizer(root_key, biscuit.WithWorldOptions(datalog.WithMaxDuration(time.Second)))
 
 	if err != nil {
 		CompareError(err, v.Result.Err, t)
@@ -204,6 +206,7 @@ func CompareResult(root_key ed25519.PublicKey, filename string, token biscuit.Bi
 }
 
 func CompareError(authorization_error error, sample_error *BiscuitError, t *testing.T) {
+	require.NotNil(t, sample_error, "unexpected error: %v", authorization_error)
 	error_string := authorization_error.Error()
 	if sample_error.Format != nil {
 		require.Equal(t, error_string, "biscuit: invalid signature")
