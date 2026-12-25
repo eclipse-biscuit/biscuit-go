@@ -267,14 +267,18 @@ func predReadMinVersion(p datalog.Predicate) uint32 {
 }
 
 func termReadMinVersion(t datalog.Term) uint32 {
-	if s, ok := t.(datalog.Set); ok {
+	switch v := t.(type) {
+	case datalog.Null:
+		return 6
+	case datalog.Set:
 		ver := MinSchemaVersion
-		for _, e := range s {
+		for _, e := range v {
 			ver = max(ver, termReadMinVersion(e))
 		}
 		return ver
+	default:
+		return MinSchemaVersion
 	}
-	return MinSchemaVersion
 }
 
 func exprReadMinVersion(e datalog.Expression) uint32 {
@@ -283,10 +287,16 @@ func exprReadMinVersion(e datalog.Expression) uint32 {
 		switch op := op.(type) {
 		case datalog.Value:
 			ver = max(ver, termReadMinVersion(op.ID))
+		case datalog.UnaryOp:
+			if op.UnaryOpFunc.Type() == datalog.UnaryTypeOf {
+				ver = max(ver, 6)
+			}
 		case datalog.BinaryOp:
 			switch op.BinaryOpFunc.Type() {
 			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
 				ver = max(ver, 4)
+			case datalog.BinaryHeterogeneousEqual, datalog.BinaryHeterogeneousNotEqual:
+				ver = max(ver, 6)
 			}
 		}
 	}

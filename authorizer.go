@@ -547,6 +547,7 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 	facts := *v.world.Facts()
 	protoFacts := make([]*pb.Fact, len(facts))
 	for i, fact := range facts {
+		version = max(version, predMinVersion(fact.Predicate))
 		protoFact, err := tokenFactToProtoFactV2(fact)
 		if err != nil {
 			return nil, fmt.Errorf("verifier: failed to convert fact: %w", err)

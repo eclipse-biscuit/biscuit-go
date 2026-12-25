@@ -678,6 +678,34 @@ func TestProtoBlockValidationAndSetDedup(t *testing.T) {
 				}},
 			},
 		},
+		{
+			name: "v5 block rejects v3.3 null term",
+			block: &pb.Block{
+				Version: &v5,
+				Facts: []*pb.Fact{{
+					Predicate: &pb.Predicate{
+						Name:  proto.Uint64(0),
+						Terms: []*pb.Term{{Content: &pb.Term_Null{Null: &pb.Empty{}}}},
+					},
+				}},
+			},
+		},
+		{
+			name: "v5 block rejects v3.3 typeof op",
+			block: &pb.Block{
+				Version: &v5,
+				Checks: []*pb.Check{{
+					Queries: []*pb.Rule{{
+						Head: &pb.Predicate{Name: proto.Uint64(0)},
+						Expressions: []*pb.Expression{{
+							Ops: []*pb.Op{{
+								Content: &pb.Op_Unary{Unary: &pb.OpUnary{Kind: pb.OpUnary_TypeOf.Enum()}},
+							}},
+						}},
+					}},
+				}},
+			},
+		},
 	}
 
 	for _, tc := range tests {

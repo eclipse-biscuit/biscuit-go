@@ -59,6 +59,7 @@ func (p *Parameter) Parse(lex *lexer.PeekingLexer) error {
 	closeTok := lex.Next()
 	if closeTok.Value != "}" ||
 		(name.Type != tokIdent && name.Type != tokUpperIdent) ||
+		name.Value == "null" ||
 		name.Pos.Offset != open.Pos.Offset+1 ||
 		closeTok.Pos.Offset != name.Pos.Offset+len(name.Value) {
 		lex.LoadCheckpoint(cp)
@@ -366,6 +367,7 @@ type Term struct {
 	Date      *string        `| @DateTime`
 	Integer   *IntLiteral    `| @@`
 	Bool      *Bool          `| @Bool`
+	Null      bool           `| @"null"`
 	Set       *SetLiteral    `| @@`
 }
 
@@ -408,13 +410,16 @@ const (
 	OpBitwiseAnd
 	OpBitwiseOr
 	OpBitwiseXor
+	OpTypeOf
+	OpHeterogeneousEqual
+	OpHeterogeneousNotEqual
 )
 
 var operatorMap = map[string]Operator{
 	"+": OpAdd,
 	"-": OpSub, "*": OpMul, "/": OpDiv, "&&": OpAnd, "||": OpOr, "<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
-	"==": OpEqual, "===": OpEqual, "!=": OpNotEqual, "!==": OpNotEqual, "&": OpBitwiseAnd, "|": OpBitwiseOr, "^": OpBitwiseXor,
-	"contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength}
+	"==": OpHeterogeneousEqual, "===": OpEqual, "!=": OpHeterogeneousNotEqual, "!==": OpNotEqual, "&": OpBitwiseAnd, "|": OpBitwiseOr, "^": OpBitwiseXor,
+	"contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength, "type": OpTypeOf}
 
 func (o *Operator) Capture(s []string) error {
 	*o = operatorMap[s[0]]
@@ -513,7 +518,7 @@ type Expr6 struct {
 }
 
 type OpExpr7 struct {
-	Operator   Operator    `Dot @("matches" | "starts_with" | "ends_with" | "contains" | "union" | "intersection" | "length")`
+	Operator   Operator    `Dot @("matches" | "starts_with" | "ends_with" | "contains" | "union" | "intersection" | "length" | "type")`
 	Expression *Expression `"(" @@? ")"`
 }
 
@@ -761,9 +766,9 @@ func (e *OpExpr7) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr7) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if e.Operator == OpLength {
+	if e.Operator == OpLength || e.Operator == OpTypeOf {
 		if e.Expression != nil {
-			return errors.New("parser: .length() takes no arguments")
+			return errors.New("parser: unary method takes no arguments")
 		}
 	} else {
 		if e.Expression == nil {
@@ -827,6 +832,12 @@ func (op *Operator) toExpr(expr *biscuit.Expression) error {
 		biscuit_op = biscuit.BinaryBitwiseOr
 	case OpBitwiseXor:
 		biscuit_op = biscuit.BinaryBitwiseXor
+	case OpTypeOf:
+		biscuit_op = biscuit.UnaryTypeOf
+	case OpHeterogeneousEqual:
+		biscuit_op = biscuit.BinaryHeterogeneousEqual
+	case OpHeterogeneousNotEqual:
+		biscuit_op = biscuit.BinaryHeterogeneousNotEqual
 	default:
 		return fmt.Errorf("parser: unsupported operator %d", *op)
 	}
@@ -905,6 +916,8 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 		biscuitTerm = biscuit.Bytes(b)
 	case a.Bool != nil:
 		biscuitTerm = biscuit.Bool(*a.Bool)
+	case a.Null:
+		biscuitTerm = biscuit.Null{}
 	case a.Set != nil:
 		if a.Set.Empty {
 			biscuitTerm = biscuit.Set{}
@@ -960,6 +973,8 @@ func termsEqual(a, b biscuit.Term) bool {
 		return x == b.(biscuit.Variable)
 	case biscuit.Bool:
 		return x == b.(biscuit.Bool)
+	case biscuit.Null:
+		return true
 	case biscuit.Date:
 		return time.Time(x).Unix() == time.Time(b.(biscuit.Date)).Unix()
 	case biscuit.Bytes:

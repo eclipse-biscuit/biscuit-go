@@ -42,6 +42,10 @@ func ruleMinVersion(r datalog.Rule) uint32 {
 	if len(r.Scopes) > 0 {
 		ver = max(ver, 4)
 	}
+	ver = max(ver, predMinVersion(r.Head))
+	for _, p := range r.Body {
+		ver = max(ver, predMinVersion(p))
+	}
 	for _, e := range r.Expressions {
 		ver = max(ver, exprMinVersion(e))
 	}
@@ -69,6 +73,11 @@ func blockMinVersion(b *Block) uint32 {
 	if len(b.scopes) > 0 {
 		ver = max(ver, 4)
 	}
+	if b.facts != nil {
+		for _, f := range *b.facts {
+			ver = max(ver, predMinVersion(f.Predicate))
+		}
+	}
 	for _, r := range b.rules {
 		ver = max(ver, ruleMinVersion(r))
 	}
@@ -81,13 +90,45 @@ func blockMinVersion(b *Block) uint32 {
 	return ver
 }
 
+func termMinVersion(t datalog.Term) uint32 {
+	switch v := t.(type) {
+	case datalog.Null:
+		return 6
+	case datalog.Set:
+		ver := MinSchemaVersion
+		for _, e := range v {
+			ver = max(ver, termMinVersion(e))
+		}
+		return ver
+	default:
+		return MinSchemaVersion
+	}
+}
+
+func predMinVersion(p datalog.Predicate) uint32 {
+	ver := MinSchemaVersion
+	for _, t := range p.Terms {
+		ver = max(ver, termMinVersion(t))
+	}
+	return ver
+}
+
 func exprMinVersion(e datalog.Expression) uint32 {
 	ver := MinSchemaVersion
 	for _, op := range e {
-		if b, ok := op.(datalog.BinaryOp); ok {
-			switch b.BinaryOpFunc.Type() {
+		switch op := op.(type) {
+		case datalog.Value:
+			ver = max(ver, termMinVersion(op.ID))
+		case datalog.UnaryOp:
+			if op.UnaryOpFunc.Type() == datalog.UnaryTypeOf {
+				ver = max(ver, 6)
+			}
+		case datalog.BinaryOp:
+			switch op.BinaryOpFunc.Type() {
 			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
 				ver = max(ver, 4)
+			case datalog.BinaryHeterogeneousEqual, datalog.BinaryHeterogeneousNotEqual:
+				ver = max(ver, 6)
 			}
 		}
 	}
@@ -272,6 +313,8 @@ func fromDatalogID(symbols *datalog.SymbolTable, id datalog.Term) (Term, error) 
 			set = append(set, setTerm)
 		}
 		a = set
+	case datalog.TermTypeNull:
+		a = Null{}
 	default:
 		return nil, fmt.Errorf("unsupported term type: %v", id.Type())
 	}
@@ -424,6 +467,7 @@ const (
 	UnaryNegate
 	UnaryParens
 	UnaryLength
+	UnaryTypeOf
 )
 
 func (UnaryOp) Type() OpType {
@@ -437,6 +481,8 @@ func (op UnaryOp) convert(symbols *datalog.SymbolTable) datalog.Op {
 		return datalog.UnaryOp{UnaryOpFunc: datalog.Parens{}}
 	case UnaryLength:
 		return datalog.UnaryOp{UnaryOpFunc: datalog.Length{}}
+	case UnaryTypeOf:
+		return datalog.UnaryOp{UnaryOpFunc: datalog.TypeOf{}}
 	default:
 		panic(fmt.Sprintf("biscuit: cannot convert invalid unary op type: %v", op))
 	}
@@ -450,6 +496,8 @@ func fromDatalogUnaryOp(symbols *datalog.SymbolTable, dlUnary datalog.UnaryOp) (
 		return UnaryParens, nil
 	case datalog.UnaryLength:
 		return UnaryLength, nil
+	case datalog.UnaryTypeOf:
+		return UnaryTypeOf, nil
 	default:
 		return UnaryUndefined, fmt.Errorf("unsupported datalog unary op: %v", dlUnary.UnaryOpFunc.Type())
 	}
@@ -482,6 +530,8 @@ const (
 	BinaryBitwiseAnd
 	BinaryBitwiseOr
 	BinaryBitwiseXor
+	BinaryHeterogeneousEqual
+	BinaryHeterogeneousNotEqual
 )
 
 func (BinaryOp) Type() OpType {
@@ -531,6 +581,10 @@ func (op BinaryOp) convert(symbols *datalog.SymbolTable) datalog.Op {
 		return datalog.BinaryOp{BinaryOpFunc: datalog.BitwiseOr{}}
 	case BinaryBitwiseXor:
 		return datalog.BinaryOp{BinaryOpFunc: datalog.BitwiseXor{}}
+	case BinaryHeterogeneousEqual:
+		return datalog.BinaryOp{BinaryOpFunc: datalog.HeterogeneousEqual{}}
+	case BinaryHeterogeneousNotEqual:
+		return datalog.BinaryOp{BinaryOpFunc: datalog.HeterogeneousNotEqual{}}
 	default:
 		panic(fmt.Sprintf("biscuit: cannot convert invalid binary op type: %v", op))
 	}
@@ -580,6 +634,10 @@ func fromDatalogBinaryOp(symbols *datalog.SymbolTable, dbBinary datalog.BinaryOp
 		return BinaryBitwiseOr, nil
 	case datalog.BinaryBitwiseXor:
 		return BinaryBitwiseXor, nil
+	case datalog.BinaryHeterogeneousEqual:
+		return BinaryHeterogeneousEqual, nil
+	case datalog.BinaryHeterogeneousNotEqual:
+		return BinaryHeterogeneousNotEqual, nil
 	default:
 		return BinaryUndefined, fmt.Errorf("unsupported datalog binary op: %v", dbBinary.BinaryOpFunc.Type())
 	}
@@ -653,6 +711,7 @@ const (
 	TermTypeBytes
 	TermTypeBool
 	TermTypeSet
+	TermTypeNull
 )
 
 type Term interface {
@@ -730,6 +789,12 @@ func (a Set) String() string {
 	sort.Strings(elts)
 	return fmt.Sprintf("{%s}", strings.Join(elts, ", "))
 }
+
+type Null struct{}
+
+func (Null) Type() TermType                              { return TermTypeNull }
+func (Null) convert(_ *datalog.SymbolTable) datalog.Term { return datalog.Null{} }
+func (Null) String() string                              { return "null" }
 
 type PolicyKind byte
 

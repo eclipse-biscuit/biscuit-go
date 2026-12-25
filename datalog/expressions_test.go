@@ -1282,3 +1282,32 @@ func TestV31Operators(t *testing.T) {
 		})
 	}
 }
+
+func TestV33NullTypeOfAndLenientEquality(t *testing.T) {
+	syms := &SymbolTable{}
+	tests := []struct {
+		name string
+		expr Expression
+		want Term
+	}{
+		{name: "null == null", expr: Expression{Value{Null{}}, Value{Null{}}, BinaryOp{HeterogeneousEqual{}}}, want: Bool(true)},
+		{name: "null == int", expr: Expression{Value{Null{}}, Value{Integer(0)}, BinaryOp{HeterogeneousEqual{}}}, want: Bool(false)},
+		{name: "1 != true", expr: Expression{Value{Integer(1)}, Value{Bool(true)}, BinaryOp{HeterogeneousNotEqual{}}}, want: Bool(true)},
+		{name: "1 != 1", expr: Expression{Value{Integer(1)}, Value{Integer(1)}, BinaryOp{HeterogeneousNotEqual{}}}, want: Bool(false)},
+		{name: "type of null", expr: Expression{Value{Null{}}, UnaryOp{TypeOf{}}}, want: syms.Insert("null")},
+		{name: "type of integer", expr: Expression{Value{Integer(1)}, UnaryOp{TypeOf{}}}, want: syms.Insert("integer")},
+		{name: "type of set", expr: Expression{Value{Set{}}, UnaryOp{TypeOf{}}}, want: syms.Insert("set")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.expr.Evaluate(nil, syms)
+			if err != nil || !got.Equal(tc.want) {
+				t.Fatalf("Evaluate() = (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+
+	if _, err := (TypeOf{}).Eval(Integer(1), nil); err == nil {
+		t.Fatal("TypeOf.Eval(1, nil) succeeded, want error")
+	}
+}

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
+	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestAuthorizerAppliesOptions(t *testing.T) {
@@ -499,5 +501,77 @@ func TestAuthorizerQueryWrapsExecutionError(t *testing.T) {
 	})
 	if !errors.Is(err, ErrExecution) {
 		t.Fatalf("Query(1/0) err = %v, want errors.Is %v", err, ErrExecution)
+	}
+}
+
+func TestSerializePoliciesVersion(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		configure   func(Authorizer)
+		wantVersion uint32
+	}{
+		{
+			name:        "v3 baseline",
+			configure:   func(a Authorizer) { a.AddPolicy(DefaultAllowPolicy) },
+			wantVersion: 3,
+		},
+		{
+			name: "v4 bitwise op in check",
+			configure: func(a Authorizer) {
+				a.AddCheck(Check{Queries: []Rule{{
+					Expressions: []Expression{{Value{Integer(1)}, Value{Integer(2)}, BinaryNotEqual}},
+				}}})
+			},
+			wantVersion: 4,
+		},
+		{
+			name: "v6 heterogeneous equal in policy",
+			configure: func(a Authorizer) {
+				a.AddPolicy(Policy{
+					Kind: PolicyKindAllow,
+					Queries: []Rule{{
+						Expressions: []Expression{{Value{Integer(1)}, Value{Integer(1)}, BinaryHeterogeneousEqual}},
+					}},
+				})
+			},
+			wantVersion: 6,
+		},
+		{
+			name: "v6 null fact",
+			configure: func(a Authorizer) {
+				a.AddFact(Fact{Predicate{Name: "empty", IDs: []Term{Null{}}}})
+			},
+			wantVersion: 6,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := tok.Authorizer(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.configure(a)
+			raw, err := a.SerializePolicies()
+			if err != nil {
+				t.Fatalf("SerializePolicies: %v", err)
+			}
+			var pbPol pb.AuthorizerPolicies
+			if err := proto.Unmarshal(raw, &pbPol); err != nil {
+				t.Fatalf("Unmarshal AuthorizerPolicies: %v", err)
+			}
+			if got := pbPol.GetVersion(); got != tc.wantVersion {
+				t.Fatalf("AuthorizerPolicies.Version = %d, want %d", got, tc.wantVersion)
+			}
+		})
 	}
 }

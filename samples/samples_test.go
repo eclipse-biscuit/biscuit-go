@@ -124,9 +124,7 @@ func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
 	// Samples that require v3.1-v3.3 features planned for Phase 2 (operators,
 	// null, heterogeneous equality, closures, arrays/maps, extern::, string escapes).
 	switch c.Filename {
-	case "test030_null.bc",
-		"test031_heterogeneous_equal.bc",
-		"test032_laziness_closures.bc",
+	case "test032_laziness_closures.bc",
 		"test033_typeof.bc",
 		"test034_array_map.bc",
 		"test035_ffi.bc",

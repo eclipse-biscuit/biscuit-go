@@ -133,6 +133,10 @@ func tokenIDToProtoIDV2(input datalog.Term) (*pb.Term, error) {
 				},
 			},
 		}
+	case datalog.TermTypeNull:
+		pbId = &pb.Term{
+			Content: &pb.Term_Null{Null: &pb.Empty{}},
+		}
 	default:
 		return nil, fmt.Errorf("biscuit: failed to convert token ID to proto ID: unsupported id type: %v", input.Type())
 	}
@@ -179,6 +183,8 @@ func protoIDToTokenIDV2(input *pb.Term) (*datalog.Term, error) {
 			datalogSet = append(datalogSet, *datalogElt)
 		}
 		id = datalog.NewSet(datalogSet...)
+	case *pb.Term_Null:
+		id = datalog.Null{}
 	default:
 		return nil, fmt.Errorf("biscuit: failed to convert proto ID to token ID: unsupported id type: %T", input.GetContent())
 	}
@@ -334,6 +340,8 @@ func tokenExprUnaryToProtoExprUnary(op datalog.UnaryOp) (*pb.OpUnary, error) {
 		pbUnaryKind = pb.OpUnary_Parens
 	case datalog.UnaryLength:
 		pbUnaryKind = pb.OpUnary_Length
+	case datalog.UnaryTypeOf:
+		pbUnaryKind = pb.OpUnary_TypeOf
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported UnaryOpFunc type: %v", op.UnaryOpFunc.Type())
 	}
@@ -352,6 +360,8 @@ func protoExprUnaryToTokenExprUnary(op *pb.OpUnary) (datalog.UnaryOpFunc, error)
 		unaryOp = datalog.Parens{}
 	case pb.OpUnary_Length:
 		unaryOp = datalog.Length{}
+	case pb.OpUnary_TypeOf:
+		unaryOp = datalog.TypeOf{}
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported proto OpUnary type: %v", op.Kind)
 	}
@@ -403,6 +413,10 @@ func tokenExprBinaryToProtoExprBinary(op datalog.BinaryOp) (*pb.OpBinary, error)
 		pbBinaryKind = pb.OpBinary_BitwiseOr
 	case datalog.BinaryBitwiseXor:
 		pbBinaryKind = pb.OpBinary_BitwiseXor
+	case datalog.BinaryHeterogeneousEqual:
+		pbBinaryKind = pb.OpBinary_HeterogeneousEqual
+	case datalog.BinaryHeterogeneousNotEqual:
+		pbBinaryKind = pb.OpBinary_HeterogeneousNotEqual
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported BinaryOpFunc type: %v", op.BinaryOpFunc.Type())
 	}
@@ -457,6 +471,10 @@ func protoExprBinaryToTokenExprBinary(op *pb.OpBinary) (datalog.BinaryOpFunc, er
 		binaryOp = datalog.BitwiseOr{}
 	case pb.OpBinary_BitwiseXor:
 		binaryOp = datalog.BitwiseXor{}
+	case pb.OpBinary_HeterogeneousEqual:
+		binaryOp = datalog.HeterogeneousEqual{}
+	case pb.OpBinary_HeterogeneousNotEqual:
+		binaryOp = datalog.HeterogeneousNotEqual{}
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported proto OpBinary type: %v", op.Kind)
 	}

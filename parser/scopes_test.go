@@ -29,6 +29,8 @@ func TestParameterAndSetSyntax(t *testing.T) {
 		{name: "empty set", src: `f({,})`, want: `f({,})`},
 		{name: "singleton bool true", src: `f({true})`, want: `f({true})`},
 		{name: "singleton bool false", src: `f({false})`, want: `f({false})`},
+		{name: "singleton null", src: `f({null})`, want: `f({null})`},
+		{name: "null fact", src: `f(null)`, want: `f(null)`},
 		{name: "singleton int", src: `f({0})`, want: `f({0})`},
 		{name: "singleton hex", src: `f({hex:01})`, want: `f({hex:01})`},
 		{name: "set with param", src: `f({{p}})`, want: `f({"ok"})`},
