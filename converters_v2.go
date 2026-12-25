@@ -292,6 +292,20 @@ func tokenExpressionToProtoExpressionV2(input datalog.Expression) (*pb.Expressio
 				return nil, err
 			}
 			pbExpr.Ops[i] = &pb.Op{Content: &pb.Op_Binary{Binary: pbBinary}}
+		case datalog.OpTypeClosure:
+			c := op.(datalog.Closure)
+			pbOps, err := tokenExpressionToProtoExpressionV2(c.Ops)
+			if err != nil {
+				return nil, err
+			}
+			params := make([]uint32, len(c.Params))
+			for j, p := range c.Params {
+				params[j] = uint32(p)
+			}
+			pbExpr.Ops[i] = &pb.Op{Content: &pb.Op_Closure{Closure: &pb.OpClosure{
+				Params: params,
+				Ops:    pbOps.Ops,
+			}}}
 		default:
 			return nil, fmt.Errorf("biscuit: unsupported expression type: %v", op.Type())
 		}
@@ -324,6 +338,20 @@ func protoExpressionToTokenExpressionV2(input *pb.Expression) (datalog.Expressio
 				return nil, err
 			}
 			expr[i] = datalog.BinaryOp{BinaryOpFunc: op}
+		case *pb.Op_Closure:
+			c := op.GetClosure()
+			if c == nil {
+				return nil, errors.New("biscuit: nil proto OpClosure")
+			}
+			ops, err := protoExpressionToTokenExpressionV2(&pb.Expression{Ops: c.Ops})
+			if err != nil {
+				return nil, err
+			}
+			params := make([]datalog.Variable, len(c.Params))
+			for j, p := range c.Params {
+				params[j] = datalog.Variable(p)
+			}
+			expr[i] = datalog.Closure{Params: params, Ops: ops}
 		default:
 			return nil, fmt.Errorf("biscuit: unsupported proto expression type: %T", op.GetContent())
 		}
@@ -417,6 +445,16 @@ func tokenExprBinaryToProtoExprBinary(op datalog.BinaryOp) (*pb.OpBinary, error)
 		pbBinaryKind = pb.OpBinary_HeterogeneousEqual
 	case datalog.BinaryHeterogeneousNotEqual:
 		pbBinaryKind = pb.OpBinary_HeterogeneousNotEqual
+	case datalog.BinaryLazyAnd:
+		pbBinaryKind = pb.OpBinary_LazyAnd
+	case datalog.BinaryLazyOr:
+		pbBinaryKind = pb.OpBinary_LazyOr
+	case datalog.BinaryAll:
+		pbBinaryKind = pb.OpBinary_All
+	case datalog.BinaryAny:
+		pbBinaryKind = pb.OpBinary_Any
+	case datalog.BinaryTryOr:
+		pbBinaryKind = pb.OpBinary_TryOr
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported BinaryOpFunc type: %v", op.BinaryOpFunc.Type())
 	}
@@ -475,6 +513,16 @@ func protoExprBinaryToTokenExprBinary(op *pb.OpBinary) (datalog.BinaryOpFunc, er
 		binaryOp = datalog.HeterogeneousEqual{}
 	case pb.OpBinary_HeterogeneousNotEqual:
 		binaryOp = datalog.HeterogeneousNotEqual{}
+	case pb.OpBinary_LazyAnd:
+		binaryOp = datalog.LazyAnd{}
+	case pb.OpBinary_LazyOr:
+		binaryOp = datalog.LazyOr{}
+	case pb.OpBinary_All:
+		binaryOp = datalog.All{}
+	case pb.OpBinary_Any:
+		binaryOp = datalog.Any{}
+	case pb.OpBinary_TryOr:
+		binaryOp = datalog.TryOr{}
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported proto OpBinary type: %v", op.Kind)
 	}

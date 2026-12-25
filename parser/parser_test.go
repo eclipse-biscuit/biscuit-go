@@ -424,10 +424,12 @@ func getRuleTestCases() []testCase {
 				Expressions: []biscuit.Expression{
 					{
 						biscuit.Value{Term: biscuit.Bool(true)},
-						biscuit.Value{Term: biscuit.Bool(false)},
-						biscuit.Value{Term: biscuit.Bool(true)},
-						biscuit.BinaryAnd,
-						biscuit.BinaryOr,
+						biscuit.Closure{Body: biscuit.Expression{
+							biscuit.Value{Term: biscuit.Bool(false)},
+							biscuit.Closure{Body: biscuit.Expression{biscuit.Value{Term: biscuit.Bool(true)}}},
+							biscuit.BinaryLazyAnd,
+						}},
+						biscuit.BinaryLazyOr,
 					},
 				},
 			},
