@@ -684,12 +684,15 @@ func (a Set) convert(symbols *datalog.SymbolTable) datalog.Term {
 	return datalog.NewSet(datalogSet...)
 }
 func (a Set) String() string {
+	if len(a) == 0 {
+		return "{,}"
+	}
 	elts := make([]string, 0, len(a))
 	for _, e := range a {
 		elts = append(elts, e.String())
 	}
 	sort.Strings(elts)
-	return fmt.Sprintf("[%s]", strings.Join(elts, ", "))
+	return fmt.Sprintf("{%s}", strings.Join(elts, ", "))
 }
 
 type PolicyKind byte

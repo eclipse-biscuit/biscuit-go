@@ -95,12 +95,15 @@ func (s Set) Equal(t Term) bool {
 }
 
 func (s Set) String() string {
+	if len(s) == 0 {
+		return "{,}"
+	}
 	eltStr := make([]string, 0, len(s))
 	for _, e := range s {
 		eltStr = append(eltStr, e.String())
 	}
 	sort.Strings(eltStr)
-	return fmt.Sprintf("[%s]", strings.Join(eltStr, ", "))
+	return fmt.Sprintf("{%s}", strings.Join(eltStr, ", "))
 }
 
 func (s Set) Intersect(t Set) Set {

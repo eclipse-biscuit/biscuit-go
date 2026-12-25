@@ -36,10 +36,10 @@ func TestSymbolDebuggerSets(t *testing.T) {
 	a, b := syms.Insert("A"), syms.Insert("B")
 	op := Variable(syms.Insert("op"))
 
-	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{b, a}}}), `allowed(["A", "B"])`; got != want {
+	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{b, a}}}), `allowed({"A", "B"})`; got != want {
 		t.Fatalf("Predicate(set) = %q, want %q", got, want)
 	}
-	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{}}}), `allowed([])`; got != want {
+	if got, want := dbg.Predicate(Predicate{allowed, []Term{Set{}}}), `allowed({,})`; got != want {
 		t.Fatalf("Predicate(empty set) = %q, want %q", got, want)
 	}
 	expr := Expression{
@@ -47,7 +47,7 @@ func TestSymbolDebuggerSets(t *testing.T) {
 		Value{op},
 		BinaryOp{Contains{}},
 	}
-	if got, want := dbg.Expression(expr), `["A", "B"].contains($op)`; got != want {
+	if got, want := dbg.Expression(expr), `{"A", "B"}.contains($op)`; got != want {
 		t.Fatalf("Expression(set) = %q, want %q", got, want)
 	}
 }
