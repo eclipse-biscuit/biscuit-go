@@ -72,7 +72,7 @@ func (e *evaluator) evalExpressions(vars MatchedVariables) (bool, error) {
 		if err := e.budget.tick(1); err != nil {
 			return false, err
 		}
-		res, err := expr.Evaluate(vars, scratch)
+		res, err := expr.evaluate(vars, scratch, e.budget)
 		if err != nil {
 			return false, err
 		}

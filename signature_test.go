@@ -706,6 +706,22 @@ func TestProtoBlockValidationAndSetDedup(t *testing.T) {
 				}},
 			},
 		},
+		{
+			name: "v5 block rejects v3.3 closure op",
+			block: &pb.Block{
+				Version: &v5,
+				Checks: []*pb.Check{{
+					Queries: []*pb.Rule{{
+						Head: &pb.Predicate{Name: proto.Uint64(0)},
+						Expressions: []*pb.Expression{{
+							Ops: []*pb.Op{{
+								Content: &pb.Op_Closure{Closure: &pb.OpClosure{}},
+							}},
+						}},
+					}},
+				}},
+			},
+		},
 	}
 
 	for _, tc := range tests {

@@ -291,11 +291,14 @@ func exprReadMinVersion(e datalog.Expression) uint32 {
 			if op.UnaryOpFunc.Type() == datalog.UnaryTypeOf {
 				ver = max(ver, 6)
 			}
+		case datalog.Closure:
+			ver = max(ver, 6)
 		case datalog.BinaryOp:
 			switch op.BinaryOpFunc.Type() {
 			case datalog.BinaryNotEqual, datalog.BinaryBitwiseAnd, datalog.BinaryBitwiseOr, datalog.BinaryBitwiseXor:
 				ver = max(ver, 4)
-			case datalog.BinaryHeterogeneousEqual, datalog.BinaryHeterogeneousNotEqual:
+			case datalog.BinaryHeterogeneousEqual, datalog.BinaryHeterogeneousNotEqual,
+				datalog.BinaryLazyAnd, datalog.BinaryLazyOr, datalog.BinaryAll, datalog.BinaryAny:
 				ver = max(ver, 6)
 			}
 		}

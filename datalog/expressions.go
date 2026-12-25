@@ -18,63 +18,96 @@ import (
 const maxStackSize = 1000
 
 var (
-	ErrExprDivByZero = errors.New("datalog: Div by zero")
-	ErrInt64Overflow = errors.New("datalog: expression overflowed int64")
-	ErrNotBool       = errors.New("datalog: expression did not evaluate to a boolean")
+	ErrExprDivByZero    = errors.New("datalog: Div by zero")
+	ErrInt64Overflow    = errors.New("datalog: expression overflowed int64")
+	ErrNotBool          = errors.New("datalog: expression did not evaluate to a boolean")
+	ErrShadowedVariable = errors.New("datalog: closure parameter shadows an existing variable")
 )
 
 type Expression []Op
 
+type evalItem struct {
+	term    Term
+	closure *Closure
+}
+
+type evalStack []evalItem
+
+func (s *evalStack) push(v evalItem) error {
+	if len(*s) >= maxStackSize {
+		return errors.New("stack overflow")
+	}
+	*s = append(*s, v)
+	return nil
+}
+
+func (s *evalStack) pop() (evalItem, error) {
+	if len(*s) == 0 {
+		return evalItem{}, errors.New("cannot pop from empty stack")
+	}
+	v := (*s)[len(*s)-1]
+	*s = (*s)[:len(*s)-1]
+	return v, nil
+}
+
 func (e *Expression) Evaluate(values map[Variable]*Term, symbols *SymbolTable) (Term, error) {
-	s := &stack{}
+	return e.evaluate(values, symbols, nil)
+}
+
+func (e *Expression) evaluate(values map[Variable]*Term, symbols *SymbolTable, budget *runBudget) (Term, error) {
+	s := &evalStack{}
 
 	for _, op := range *e {
+		if err := budget.tick(1); err != nil {
+			return nil, err
+		}
 		switch op.Type() {
 		case OpTypeValue:
 			id := op.(Value).ID
-			switch id.Type() {
-			case TermTypeVariable:
-				idptr, ok := values[id.(Variable)]
-				if !ok {
-					return nil, fmt.Errorf("datalog: expressions: unknown variable %d", id.(Variable))
+			if v, ok := id.(Variable); ok {
+				idptr, exists := values[v]
+				if !exists || idptr == nil {
+					return nil, fmt.Errorf("datalog: expressions: unknown variable %d", v)
 				}
 				id = *idptr
-			default: // do nothing
 			}
-			err := s.Push(id)
-			if err != nil {
+			if err := s.push(evalItem{term: id}); err != nil {
+				return nil, fmt.Errorf("datalog: expressions: stack overflow")
+			}
+		case OpTypeClosure:
+			c := op.(Closure)
+			if err := s.push(evalItem{closure: &c}); err != nil {
 				return nil, fmt.Errorf("datalog: expressions: stack overflow")
 			}
 		case OpTypeUnary:
-			v, err := s.Pop()
+			v, err := s.pop()
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: failed to pop unary value: %w", err)
 			}
-
-			res, err := op.(UnaryOp).Eval(v, symbols)
+			if v.closure != nil {
+				return nil, fmt.Errorf("datalog: expressions: unexpected closure operand for unary op")
+			}
+			res, err := op.(UnaryOp).Eval(v.term, symbols)
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: unary eval failed: %w", err)
 			}
-			err = s.Push(res)
-			if err != nil {
+			if err := s.push(evalItem{term: res}); err != nil {
 				return nil, fmt.Errorf("datalog: expressions: stack overflow")
 			}
 		case OpTypeBinary:
-			right, err := s.Pop()
+			right, err := s.pop()
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: failed to pop binary right value: %w", err)
 			}
-			left, err := s.Pop()
+			left, err := s.pop()
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: failed to pop binary left value: %w", err)
 			}
-
-			res, err := op.(BinaryOp).Eval(left, right, symbols)
+			res, err := evalBinaryItem(op.(BinaryOp), left, right, values, symbols, budget)
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: binary eval failed: %w", err)
 			}
-			err = s.Push(res)
-			if err != nil {
+			if err := s.push(evalItem{term: res}); err != nil {
 				return nil, fmt.Errorf("datalog: expressions: stack overflow")
 			}
 		default:
@@ -82,12 +115,102 @@ func (e *Expression) Evaluate(values map[Variable]*Term, symbols *SymbolTable) (
 		}
 	}
 
-	// after processing all operations, there must be a single value left in the stack
 	if len(*s) != 1 {
 		return nil, fmt.Errorf("datalog: expressions: invalid resulting stack: %#v", *s)
 	}
+	top, err := s.pop()
+	if err != nil {
+		return nil, err
+	}
+	if top.closure != nil {
+		return nil, errors.New("datalog: expressions: expression evaluated to a closure")
+	}
+	return top.term, nil
+}
 
-	return s.Pop()
+func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term, symbols *SymbolTable, budget *runBudget) (Term, error) {
+	switch op.BinaryOpFunc.Type() {
+	case BinaryLazyAnd, BinaryLazyOr:
+		isAnd := op.BinaryOpFunc.Type() == BinaryLazyAnd
+		name := "LazyOr"
+		if isAnd {
+			name = "LazyAnd"
+		}
+		if left.closure != nil || right.closure == nil || len(right.closure.Params) != 0 {
+			return nil, fmt.Errorf("datalog: %s requires bool left and 0-param closure right", name)
+		}
+		b, ok := left.term.(Bool)
+		if !ok {
+			return nil, fmt.Errorf("datalog: %s requires left Bool, got %T", name, left.term)
+		}
+		if bool(b) != isAnd {
+			return b, nil
+		}
+		res, err := right.closure.Ops.evaluate(values, symbols, budget)
+		if err != nil {
+			return nil, err
+		}
+		rb, ok := res.(Bool)
+		if !ok {
+			return nil, fmt.Errorf("datalog: %s closure must return Bool, got %T", name, res)
+		}
+		return rb, nil
+
+	case BinaryTryOr:
+		if left.closure == nil || len(left.closure.Params) != 0 || right.closure != nil {
+			return nil, errors.New("datalog: TryOr requires 0-param closure left and value right")
+		}
+		res, err := left.closure.Ops.evaluate(values, symbols, budget)
+		if err != nil {
+			if errors.Is(err, ErrWorldRunLimitTimeout) {
+				return nil, err
+			}
+			return right.term, nil
+		}
+		return res, nil
+
+	case BinaryAll, BinaryAny:
+		if left.closure != nil || right.closure == nil || len(right.closure.Params) != 1 {
+			return nil, errors.New("datalog: All/Any requires collection left and 1-param closure right")
+		}
+		param := right.closure.Params[0]
+		if _, exists := values[param]; exists {
+			return nil, ErrShadowedVariable
+		}
+		set, ok := left.term.(Set)
+		if !ok {
+			return nil, fmt.Errorf("datalog: All/Any requires Set left, got %T", left.term)
+		}
+		isAll := op.BinaryOpFunc.Type() == BinaryAll
+		child := make(map[Variable]*Term, len(values)+1)
+		for k, v := range values {
+			child[k] = v
+		}
+		for _, elt := range set {
+			e := elt
+			child[param] = &e
+			res, err := right.closure.Ops.evaluate(child, symbols, budget)
+			if err != nil {
+				return nil, err
+			}
+			b, ok := res.(Bool)
+			if !ok {
+				return nil, fmt.Errorf("datalog: All/Any closure must return Bool, got %T", res)
+			}
+			if isAll && !bool(b) {
+				return Bool(false), nil
+			}
+			if !isAll && bool(b) {
+				return Bool(true), nil
+			}
+		}
+		return Bool(isAll), nil
+	}
+
+	if left.closure != nil || right.closure != nil {
+		return nil, errors.New("datalog: unexpected closure operand")
+	}
+	return op.Eval(left.term, right.term, symbols)
 }
 
 func (e *Expression) Print(symbols *SymbolTable) string {
@@ -97,6 +220,22 @@ func (e *Expression) Print(symbols *SymbolTable) string {
 		switch op.Type() {
 		case OpTypeValue:
 			if err := s.Push(SymbolDebugger{SymbolTable: symbols}.Term(op.(Value).ID)); err != nil {
+				return "<invalid expression: stack overflow>"
+			}
+		case OpTypeClosure:
+			c := op.(Closure)
+			body := c.Ops.Print(symbols)
+			var printed string
+			if len(c.Params) == 0 {
+				printed = body
+			} else {
+				params := make([]string, len(c.Params))
+				for i, p := range c.Params {
+					params[i] = "$" + symbols.Var(p)
+				}
+				printed = fmt.Sprintf("%s -> %s", strings.Join(params, ", "), body)
+			}
+			if err := s.Push(printed); err != nil {
 				return "<invalid expression: stack overflow>"
 			}
 		case OpTypeUnary:
@@ -145,6 +284,7 @@ const (
 	OpTypeValue OpType = iota
 	OpTypeUnary
 	OpTypeBinary
+	OpTypeClosure
 )
 
 type Op interface {
@@ -157,6 +297,16 @@ type Value struct {
 
 func (v Value) Type() OpType {
 	return OpTypeValue
+}
+
+// Closure is a deferred expression with optional parameter bindings (datalog v3.3).
+type Closure struct {
+	Params []Variable
+	Ops    Expression
+}
+
+func (Closure) Type() OpType {
+	return OpTypeClosure
 }
 
 type UnaryOp struct {
@@ -346,6 +496,16 @@ func (op BinaryOp) Print(left, right string) string {
 		out = fmt.Sprintf("%s == %s", left, right)
 	case BinaryHeterogeneousNotEqual:
 		out = fmt.Sprintf("%s != %s", left, right)
+	case BinaryLazyAnd:
+		out = fmt.Sprintf("%s && %s", left, right)
+	case BinaryLazyOr:
+		out = fmt.Sprintf("%s || %s", left, right)
+	case BinaryAll:
+		out = fmt.Sprintf("%s.all(%s)", left, right)
+	case BinaryAny:
+		out = fmt.Sprintf("%s.any(%s)", left, right)
+	case BinaryTryOr:
+		out = fmt.Sprintf("%s.try_or(%s)", left, right)
 	default:
 		out = fmt.Sprintf("unknown(%s, %s)", left, right)
 	}
@@ -383,6 +543,11 @@ const (
 	BinaryBitwiseXor
 	BinaryHeterogeneousEqual
 	BinaryHeterogeneousNotEqual
+	BinaryLazyAnd
+	BinaryLazyOr
+	BinaryAll
+	BinaryAny
+	BinaryTryOr
 )
 
 // LessThan returns true when left is less than right.
@@ -964,27 +1129,39 @@ func (HeterogeneousNotEqual) Eval(left, right Term, _ *SymbolTable) (Term, error
 	return Bool(!left.Equal(right)), nil
 }
 
-type stack []Term
+type LazyAnd struct{}
 
-func (s *stack) Push(v Term) error {
-	if len(*s) >= maxStackSize {
-		return errors.New("stack overflow")
-	}
-
-	*s = append(*s, v)
-
-	return nil
+func (LazyAnd) Type() BinaryOpType { return BinaryLazyAnd }
+func (LazyAnd) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: LazyAnd requires closure operand")
 }
 
-func (s *stack) Pop() (Term, error) {
-	if len(*s) == 0 {
-		return nil, errors.New("cannot pop from empty stack")
-	}
+type LazyOr struct{}
 
-	e := (*s)[len(*s)-1]
-	*s = (*s)[:len(*s)-1]
+func (LazyOr) Type() BinaryOpType { return BinaryLazyOr }
+func (LazyOr) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: LazyOr requires closure operand")
+}
 
-	return e, nil
+type All struct{}
+
+func (All) Type() BinaryOpType { return BinaryAll }
+func (All) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: All requires closure operand")
+}
+
+type Any struct{}
+
+func (Any) Type() BinaryOpType { return BinaryAny }
+func (Any) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: Any requires closure operand")
+}
+
+type TryOr struct{}
+
+func (TryOr) Type() BinaryOpType { return BinaryTryOr }
+func (TryOr) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: TryOr requires closure operand")
 }
 
 type stringstack []string
