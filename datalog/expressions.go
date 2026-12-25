@@ -178,6 +178,8 @@ func (op UnaryOp) Print(value string) string {
 		out = fmt.Sprintf("(%s)", value)
 	case UnaryLength:
 		out = fmt.Sprintf("%s.length()", value)
+	case UnaryTypeOf:
+		out = fmt.Sprintf("%s.type()", value)
 	default:
 		out = fmt.Sprintf("unknown(%s)", value)
 	}
@@ -195,6 +197,7 @@ const (
 	UnaryNegate UnaryOpType = iota
 	UnaryParens
 	UnaryLength
+	UnaryTypeOf
 )
 
 // Negate returns the negation of a value.
@@ -262,6 +265,34 @@ func (Length) Eval(value Term, symbols *SymbolTable) (Term, error) {
 	return out, nil
 }
 
+// TypeOf returns the Datalog type name of value as a String symbol.
+type TypeOf struct{}
+
+func (TypeOf) Type() UnaryOpType { return UnaryTypeOf }
+func (TypeOf) Eval(value Term, symbols *SymbolTable) (Term, error) {
+	if symbols == nil {
+		return nil, errors.New("datalog: nil symbol table")
+	}
+	switch value.Type() {
+	case TermTypeInteger:
+		return symbols.Insert("integer"), nil
+	case TermTypeString:
+		return symbols.Insert("string"), nil
+	case TermTypeDate:
+		return symbols.Insert("date"), nil
+	case TermTypeBytes:
+		return symbols.Insert("bytes"), nil
+	case TermTypeBool:
+		return symbols.Insert("bool"), nil
+	case TermTypeSet:
+		return symbols.Insert("set"), nil
+	case TermTypeNull:
+		return symbols.Insert("null"), nil
+	default:
+		return nil, fmt.Errorf("datalog: unexpected TypeOf value type: %d", value.Type())
+	}
+}
+
 type BinaryOp struct {
 	BinaryOpFunc
 }
@@ -314,6 +345,10 @@ func (op BinaryOp) Print(left, right string) string {
 		out = fmt.Sprintf("%s | %s", left, right)
 	case BinaryBitwiseXor:
 		out = fmt.Sprintf("%s ^ %s", left, right)
+	case BinaryHeterogeneousEqual:
+		out = fmt.Sprintf("%s == %s", left, right)
+	case BinaryHeterogeneousNotEqual:
+		out = fmt.Sprintf("%s != %s", left, right)
 	default:
 		out = fmt.Sprintf("unknown(%s, %s)", left, right)
 	}
@@ -349,6 +384,8 @@ const (
 	BinaryBitwiseAnd
 	BinaryBitwiseOr
 	BinaryBitwiseXor
+	BinaryHeterogeneousEqual
+	BinaryHeterogeneousNotEqual
 )
 
 // LessThan returns true when left is less than right.
@@ -475,6 +512,7 @@ func (Equal) Eval(left Term, right Term, _ *SymbolTable) (Term, error) {
 	case TermTypeDate:
 	case TermTypeBool:
 	case TermTypeSet:
+	case TermTypeNull:
 
 	default:
 		return nil, fmt.Errorf("datalog: unexpected Equal value type: %d", left.Type())
@@ -519,6 +557,7 @@ func (Contains) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) 
 	case TermTypeDate:
 	case TermTypeBool:
 	case TermTypeSet:
+	case TermTypeNull:
 
 	default:
 		return nil, fmt.Errorf("datalog: unexpected Contains right value type: %d", right.Type())
@@ -912,6 +951,29 @@ func (BitwiseXor) Eval(left, right Term, _ *SymbolTable) (Term, error) {
 		return nil, fmt.Errorf("datalog: BitwiseXor requires right Integer, got %T", right)
 	}
 	return a ^ b, nil
+}
+
+// HeterogeneousEqual returns true if left and right have the same type and value,
+// and false (without error) on type mismatch.
+type HeterogeneousEqual struct{}
+
+func (HeterogeneousEqual) Type() BinaryOpType { return BinaryHeterogeneousEqual }
+func (HeterogeneousEqual) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	if left == nil || right == nil {
+		return nil, errors.New("datalog: HeterogeneousEqual requires non-nil operands")
+	}
+	return Bool(left.Equal(right)), nil
+}
+
+// HeterogeneousNotEqual is the negation of HeterogeneousEqual.
+type HeterogeneousNotEqual struct{}
+
+func (HeterogeneousNotEqual) Type() BinaryOpType { return BinaryHeterogeneousNotEqual }
+func (HeterogeneousNotEqual) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	if left == nil || right == nil {
+		return nil, errors.New("datalog: HeterogeneousNotEqual requires non-nil operands")
+	}
+	return Bool(!left.Equal(right)), nil
 }
 
 type stack []Term
