@@ -79,7 +79,7 @@ func TestFamily(t *testing.T) {
 	t.Logf("querying r1: %s", dbg.Rule(r1))
 	queryRuleResult := w.QueryRule(r1, syms)
 	t.Logf("r1 query: %s", dbg.FactSet(queryRuleResult))
-	t.Logf("current facts: %s", dbg.FactSet(w.facts))
+	t.Logf("current facts: %s", dbg.FactSet(w.Facts()))
 
 	r2 := Rule{
 		Head: Predicate{grandparent, []Term{hashVar("grandparent"), hashVar("grandchild")}},

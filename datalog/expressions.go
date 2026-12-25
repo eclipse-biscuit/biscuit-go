@@ -224,6 +224,14 @@ func (Parens) Eval(value Term, _ *SymbolTable) (Term, error) {
 	return value, nil
 }
 
+func lookupString(symbols *SymbolTable, sym String) (string, error) {
+	s, ok := symbols.Lookup(uint64(sym))
+	if !ok {
+		return "", fmt.Errorf("%w: %d", ErrUnknownSymbol, sym)
+	}
+	return s, nil
+}
+
 // Length returns the length of a value.
 // It accepts String, Bytes and Set
 type Length struct{}
@@ -235,12 +243,15 @@ func (Length) Eval(value Term, symbols *SymbolTable) (Term, error) {
 	var out Term
 	switch value.Type() {
 	case TermTypeString:
-		str := symbols.Str(value.(String))
+		str, err := lookupString(symbols, value.(String))
+		if err != nil {
+			return nil, err
+		}
 		out = Integer(len(str))
 	case TermTypeBytes:
 		out = Integer(len(value.(Bytes)))
 	case TermTypeSet:
-		out = Integer(len(value.(Set)))
+		out = Integer(len(NewSet(value.(Set)...)))
 	default:
 		return nil, fmt.Errorf("datalog: unexpected Length value type: %d", value.Type())
 	}
@@ -471,8 +482,15 @@ func (Contains) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) 
 		if !ok {
 			return nil, fmt.Errorf("datalog: Contains requires right value to be a String, got %T", right)
 		}
-
-		return Bool(strings.Contains(symbols.Str(sleft), symbols.Str(sright))), nil
+		ls, err := lookupString(symbols, sleft)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := lookupString(symbols, sright)
+		if err != nil {
+			return nil, err
+		}
+		return Bool(strings.Contains(ls, rs)), nil
 	}
 
 	switch right.Type() {
@@ -573,7 +591,15 @@ func (Prefix) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 		return nil, fmt.Errorf("datalog: Prefix requires right value to be a String, got %T", right)
 	}
 
-	return Bool(strings.HasPrefix(symbols.Str(sleft), symbols.Str(sright))), nil
+	ls, err := lookupString(symbols, sleft)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := lookupString(symbols, sright)
+	if err != nil {
+		return nil, err
+	}
+	return Bool(strings.HasPrefix(ls, rs)), nil
 }
 
 // Suffix returns true when the left string ends with the right string.
@@ -593,7 +619,15 @@ func (Suffix) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 		return nil, fmt.Errorf("datalog: Suffix requires right value to be a String, got %T", right)
 	}
 
-	return Bool(strings.HasSuffix(symbols.Str(sleft), symbols.Str(sright))), nil
+	ls, err := lookupString(symbols, sleft)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := lookupString(symbols, sright)
+	if err != nil {
+		return nil, err
+	}
+	return Bool(strings.HasSuffix(ls, rs)), nil
 }
 
 // Regex returns true when the right string is a regexp and left matches against it.
@@ -613,11 +647,19 @@ func (Regex) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 		return nil, fmt.Errorf("datalog: Regex requires right value to be a String, got %T", right)
 	}
 
-	re, err := regexp.Compile(symbols.Str(sright))
+	ls, err := lookupString(symbols, sleft)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := lookupString(symbols, sright)
+	if err != nil {
+		return nil, err
+	}
+	re, err := regexp.Compile(rs)
 	if err != nil {
 		return nil, fmt.Errorf("datalog: invalid regex: %q: %v", right, err)
 	}
-	return Bool(re.Match([]byte(symbols.Str(sleft)))), nil
+	return Bool(re.Match([]byte(ls))), nil
 }
 
 // Add performs the addition of left + right and returns the result.
@@ -634,8 +676,18 @@ func (Add) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 		if !ok {
 			return nil, fmt.Errorf("datalog: Add requires right value to be a String, got %T", right)
 		}
-
-		s := symbols.Insert(symbols.Str(sleft) + symbols.Str(sright))
+		ls, err := lookupString(symbols, sleft)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := lookupString(symbols, sright)
+		if err != nil {
+			return nil, err
+		}
+		if symbols == nil {
+			return nil, errors.New("datalog: nil symbol table")
+		}
+		s := symbols.Insert(ls + rs)
 		return s, nil
 	}
 
