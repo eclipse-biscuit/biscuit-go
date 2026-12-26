@@ -5,6 +5,7 @@ package parser
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -28,31 +29,50 @@ var (
 // Method names (length, contains, ...) lex as Ident; the grammar matches them
 // by value after a Dot.
 var BiscuitLexerRules = []lexer.SimpleRule{
-	{Name: "Keyword", Pattern: `\b(check if|allow if|deny if)\b`},
+	{Name: "Keyword", Pattern: `\b(check[ \t\n\r]+if|check[ \t\n\r]+all|reject[ \t\n\r]+if|allow[ \t\n\r]+if|deny[ \t\n\r]+if)\b`},
 	{Name: "Hex", Pattern: `hex:([0-9a-fA-F]{2})*`},
+	{Name: "PublicKey", Pattern: `\b(ed25519|secp256r1)/[0-9a-fA-F]+`},
 	{Name: "Dot", Pattern: `\.`},
-	{Name: "Arrow", Pattern: `<-`},
+	{Name: "ClosureArrow", Pattern: `->`},
 	{Name: "Or", Pattern: `\|\|`},
 	{Name: "And", Pattern: `&&`},
-	{Name: "Operator", Pattern: `==|>=|<=|>|<|\+|-|\*`},
+	{Name: "Operator", Pattern: `===|==|!==|!=|>=|<=|>|<|\+|-|\*`},
 	{Name: "Comment", Pattern: `//[^\n]*`},
-	{Name: "String", Pattern: `\"[^\"]*\"`},
+	{Name: "String", Pattern: `"(\\["\\n]|[^"\\])*"`},
+	{Name: "InvalidString", Pattern: `"(\\.|[^"\\])*"`},
 	{Name: "Variable", Pattern: `\$[a-zA-Z0-9_:]+`},
-	{Name: "Parameter", Pattern: `\{[a-zA-Z0-9_:]+\}`},
 	{Name: "DateTime", Pattern: `\d\d\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|([-+]\d\d:\d\d))?`},
 	{Name: "Int", Pattern: `[0-9]+`},
 	{Name: "Bool", Pattern: `\b(true|false)\b`},
 	{Name: "Ident", Pattern: `[a-z][a-zA-Z0-9_:]*`},
+	{Name: "UpperIdent", Pattern: `[A-Z][a-zA-Z0-9_:]*`},
 	{Name: "Whitespace", Pattern: `[ \t]+`},
 	{Name: "EOL", Pattern: `[\n\r]+`},
 	{Name: "Punct", Pattern: `[-[!@%^&#$*()+_={}\|:;"'<,>.?/]|]`},
 }
 
+var (
+	biscuitLexer  = lexer.MustSimple(BiscuitLexerRules)
+	tokIdent      = biscuitLexer.Symbols()["Ident"]
+	tokUpperIdent = biscuitLexer.Symbols()["UpperIdent"]
+	tokInt        = biscuitLexer.Symbols()["Int"]
+)
+
 var DefaultParserOptions = []participle.Option{
-	participle.Lexer(lexer.MustSimple(BiscuitLexerRules)),
-	participle.UseLookahead(1),
+	participle.Lexer(biscuitLexer),
+	participle.UseLookahead(2),
 	participle.Elide("Whitespace", "EOL"),
-	participle.Unquote("String"),
+	participle.Map(normalizeKeyword, "Keyword"),
+	participle.Map(refuseInvalidString, "InvalidString"),
+}
+
+func normalizeKeyword(token lexer.Token) (lexer.Token, error) {
+	token.Value = strings.Join(strings.Fields(token.Value), " ")
+	return token, nil
+}
+
+func refuseInvalidString(token lexer.Token) (lexer.Token, error) {
+	return token, participle.Errorf(token.Pos, `invalid escape in the string %s: only \", \\ and \n are valid`, token.Value)
 }
 
 type Parser interface {
@@ -192,19 +212,12 @@ func (p *parser) Check(check string, parameters ParametersMap) (biscuit.Check, e
 		return biscuit.Check{}, err
 	}
 
-	queries := make([]biscuit.Rule, len(parsed.Queries))
-	for i, q := range parsed.Queries {
-		query, err := q.ToBiscuit(parameters)
-		if err != nil {
-			return biscuit.Check{}, err
-		}
-
-		queries[i] = *query
+	c, err := parsed.ToBiscuit(parameters)
+	if err != nil {
+		return biscuit.Check{}, err
 	}
 
-	return biscuit.Check{
-		Queries: queries,
-	}, nil
+	return *c, nil
 }
 
 func (p *parser) Policy(policy string, parameters ParametersMap) (biscuit.Policy, error) {
@@ -213,37 +226,12 @@ func (p *parser) Policy(policy string, parameters ParametersMap) (biscuit.Policy
 		return biscuit.Policy{}, err
 	}
 
-	var parsedQueries []*CheckQuery
-	var kind biscuit.PolicyKind
-	switch {
-	case parsed.Allow != nil:
-		{
-			parsedQueries = parsed.Allow.Queries
-			kind = biscuit.PolicyKindAllow
-			break
-		}
-	case parsed.Deny != nil:
-		{
-			parsedQueries = parsed.Deny.Queries
-			kind = biscuit.PolicyKindDeny
-			break
-		}
+	pol, err := parsed.ToBiscuit(parameters)
+	if err != nil {
+		return biscuit.Policy{}, err
 	}
 
-	queries := make([]biscuit.Rule, len(parsedQueries))
-	for i, q := range parsedQueries {
-		query, err := q.ToBiscuit(parameters)
-		if err != nil {
-			return biscuit.Policy{}, err
-		}
-
-		queries[i] = *query
-	}
-
-	return biscuit.Policy{
-		Kind:    kind,
-		Queries: queries,
-	}, nil
+	return *pol, nil
 }
 
 func (p *parser) Block(block string, parameters ParametersMap) (biscuit.ParsedBlock, error) {

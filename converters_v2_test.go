@@ -606,10 +606,6 @@ func TestConvertInvalTermsets(t *testing.T) {
 		in   datalog.Set
 	}{
 		{
-			desc: "empty set",
-			in:   datalog.Set{},
-		},
-		{
 			desc: "mixed element types",
 			in: datalog.Set{
 				syms.Insert("abc"),
@@ -638,12 +634,6 @@ func TestConvertInvalTermsets(t *testing.T) {
 		desc string
 		in   *pb.Term
 	}{
-		{
-			desc: "empty set",
-			in: &pb.Term{Content: &pb.Term_Set{Set: &pb.TermSet{
-				Set: []*pb.Term{},
-			}}},
-		},
 		{
 			desc: "mixed element types",
 			in: &pb.Term{Content: &pb.Term_Set{Set: &pb.TermSet{
@@ -887,5 +877,51 @@ func TestBlockConvertRefusesInvalidUTF8(t *testing.T) {
 	}
 	if err := auth2.LoadPolicies(rawPolicies); err == nil || !strings.Contains(err.Error(), "a symbol is not valid UTF-8") {
 		t.Fatalf("LoadPolicies(bad symbol) = %v, want invalid UTF-8 symbol error", err)
+	}
+}
+
+func TestCollectionVariablesRejectedInConverters(t *testing.T) {
+	tokenCases := []struct {
+		name string
+		term datalog.Term
+	}{
+		{name: "array with variable", term: datalog.Array{datalog.Variable(1)}},
+		{name: "nested array with variable", term: datalog.Array{datalog.Array{datalog.Variable(1)}}},
+		{name: "map with variable value", term: datalog.NewMap(datalog.MapEntry{Key: datalog.Integer(1), Value: datalog.Variable(1)})},
+	}
+	for _, tc := range tokenCases {
+		t.Run("to_proto/"+tc.name, func(t *testing.T) {
+			if _, err := tokenIDToProtoIDV2(tc.term); err == nil {
+				t.Fatalf("tokenIDToProtoIDV2(%v) succeeded, want error", tc.term)
+			}
+		})
+	}
+
+	protoCases := []struct {
+		name string
+		term *pb.Term
+	}{
+		{
+			name: "array with variable",
+			term: &pb.Term{Content: &pb.Term_Array{Array: &pb.Array{Array: []*pb.Term{
+				{Content: &pb.Term_Variable{Variable: 1}},
+			}}}},
+		},
+		{
+			name: "map with variable value",
+			term: &pb.Term{Content: &pb.Term_Map{Map: &pb.Map{Entries: []*pb.MapEntry{
+				{
+					Key:   &pb.MapKey{Content: &pb.MapKey_Integer{Integer: 1}},
+					Value: &pb.Term{Content: &pb.Term_Variable{Variable: 1}},
+				},
+			}}}},
+		},
+	}
+	for _, tc := range protoCases {
+		t.Run("from_proto/"+tc.name, func(t *testing.T) {
+			if _, err := protoIDToTokenIDV2(tc.term); err == nil {
+				t.Fatalf("protoIDToTokenIDV2(%s) succeeded, want error", tc.name)
+			}
+		})
 	}
 }

@@ -744,10 +744,10 @@ func TestBinaryRegex(t *testing.T) {
 			expectedErr: true,
 		},
 		{
-			desc:        "invalid regexp",
-			left:        syms.Insert("abc"),
-			right:       syms.Insert("[abc"),
-			expectedErr: true,
+			desc:  "invalid regexp",
+			left:  syms.Insert("abc"),
+			right: syms.Insert("[abc"),
+			res:   false,
 		},
 	}
 
@@ -1244,6 +1244,155 @@ func TestPrint(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			p := tc.expr.Print(&syms)
 			require.Equal(t, tc.res, p)
+		})
+	}
+}
+
+func TestV31Operators(t *testing.T) {
+	syms := &SymbolTable{}
+	tests := []struct {
+		name    string
+		op      BinaryOpFunc
+		left    Term
+		right   Term
+		want    Term
+		wantErr bool
+	}{
+		{name: "not equal true", op: NotEqual{}, left: Integer(1), right: Integer(2), want: Bool(true)},
+		{name: "not equal false", op: NotEqual{}, left: Integer(2), right: Integer(2), want: Bool(false)},
+		{name: "not equal type mismatch", op: NotEqual{}, left: Integer(1), right: Bool(true), wantErr: true},
+		{name: "bitwise and", op: BitwiseAnd{}, left: Integer(6), right: Integer(3), want: Integer(2)},
+		{name: "bitwise or", op: BitwiseOr{}, left: Integer(1), right: Integer(2), want: Integer(3)},
+		{name: "bitwise xor", op: BitwiseXor{}, left: Integer(3), right: Integer(3), want: Integer(0)},
+		{name: "bitwise bad type", op: BitwiseAnd{}, left: Bool(true), right: Integer(1), wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := Expression{Value{tc.left}, Value{tc.right}, BinaryOp{tc.op}}
+			got, err := expr.Evaluate(nil, syms)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Evaluate() = %v, want error", got)
+				}
+				return
+			}
+			if err != nil || !got.Equal(tc.want) {
+				t.Fatalf("Evaluate() = (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestV33NullTypeOfAndLenientEquality(t *testing.T) {
+	syms := &SymbolTable{}
+	tests := []struct {
+		name string
+		expr Expression
+		want Term
+	}{
+		{name: "null == null", expr: Expression{Value{Null{}}, Value{Null{}}, BinaryOp{HeterogeneousEqual{}}}, want: Bool(true)},
+		{name: "null == int", expr: Expression{Value{Null{}}, Value{Integer(0)}, BinaryOp{HeterogeneousEqual{}}}, want: Bool(false)},
+		{name: "1 != true", expr: Expression{Value{Integer(1)}, Value{Bool(true)}, BinaryOp{HeterogeneousNotEqual{}}}, want: Bool(true)},
+		{name: "1 != 1", expr: Expression{Value{Integer(1)}, Value{Integer(1)}, BinaryOp{HeterogeneousNotEqual{}}}, want: Bool(false)},
+		{name: "type of null", expr: Expression{Value{Null{}}, UnaryOp{TypeOf{}}}, want: syms.Insert("null")},
+		{name: "type of integer", expr: Expression{Value{Integer(1)}, UnaryOp{TypeOf{}}}, want: syms.Insert("integer")},
+		{name: "type of set", expr: Expression{Value{Set{}}, UnaryOp{TypeOf{}}}, want: syms.Insert("set")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.expr.Evaluate(nil, syms)
+			if err != nil || !got.Equal(tc.want) {
+				t.Fatalf("Evaluate() = (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+
+	if _, err := (TypeOf{}).Eval(Integer(1), nil); err == nil {
+		t.Fatal("TypeOf.Eval(1, nil) succeeded, want error")
+	}
+}
+
+func TestV33Closures(t *testing.T) {
+	syms := &SymbolTable{}
+	p := Variable(syms.Insert("p"))
+	var boundVal Term = Integer(1)
+
+	tests := []struct {
+		name    string
+		expr    Expression
+		vars    map[Variable]*Term
+		want    Term
+		wantErr error
+	}{
+		{
+			name: "lazy and short-circuits error",
+			expr: Expression{
+				Value{Bool(false)},
+				Closure{Ops: Expression{Value{Integer(1)}, Value{Integer(0)}, BinaryOp{Div{}}}},
+				BinaryOp{LazyAnd{}},
+			},
+			want: Bool(false),
+		},
+		{
+			name: "lazy or short-circuits error",
+			expr: Expression{
+				Value{Bool(true)},
+				Closure{Ops: Expression{Value{Integer(1)}, Value{Integer(0)}, BinaryOp{Div{}}}},
+				BinaryOp{LazyOr{}},
+			},
+			want: Bool(true),
+		},
+		{
+			name: "try_or catches left error",
+			expr: Expression{
+				Closure{Ops: Expression{Value{Integer(1)}, Value{Integer(0)}, BinaryOp{Div{}}}},
+				Value{Integer(99)},
+				BinaryOp{TryOr{}},
+			},
+			want: Integer(99),
+		},
+		{
+			name: "all over set true",
+			expr: Expression{
+				Value{Set{Integer(1), Integer(2)}},
+				Closure{Params: []Variable{p}, Ops: Expression{Value{p}, Value{Integer(0)}, BinaryOp{GreaterThan{}}}},
+				BinaryOp{All{}},
+			},
+			want: Bool(true),
+		},
+		{
+			name: "any over set true",
+			expr: Expression{
+				Value{Set{Integer(1), Integer(5)}},
+				Closure{Params: []Variable{p}, Ops: Expression{Value{p}, Value{Integer(3)}, BinaryOp{GreaterThan{}}}},
+				BinaryOp{Any{}},
+			},
+			want: Bool(true),
+		},
+		{
+			name: "shadowed closure variable returns ErrShadowedVariable",
+			expr: Expression{
+				Value{Set{Integer(1)}},
+				Closure{Params: []Variable{p}, Ops: Expression{Value{Bool(true)}}},
+				BinaryOp{All{}},
+			},
+			vars:    map[Variable]*Term{p: &boundVal},
+			wantErr: ErrShadowedVariable,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.expr.Evaluate(tc.vars, syms)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Evaluate() err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || !got.Equal(tc.want) {
+				t.Fatalf("Evaluate() = (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
 		})
 	}
 }

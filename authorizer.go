@@ -6,6 +6,7 @@ package biscuit
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
@@ -17,7 +18,24 @@ var (
 	ErrMissingSymbols   = errors.New("biscuit: missing symbols")
 	ErrPolicyDenied     = errors.New("biscuit: denied by policy")
 	ErrNoMatchingPolicy = errors.New("biscuit: denied by no matching policies")
+	ErrExecution        = errors.New("biscuit: expression execution error")
 )
+
+func wrapRunErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, datalog.ErrWorldRunLimitTimeout) ||
+		errors.Is(err, datalog.ErrWorldRunLimitMaxFacts) ||
+		errors.Is(err, datalog.ErrWorldRunLimitMaxIterations) {
+		return err
+	}
+	var inv datalog.InvalidRuleError
+	if errors.As(err, &inv) {
+		return fmt.Errorf("biscuit: verification failed: failed to verify rule: %w", err)
+	}
+	return fmt.Errorf("%w: %w", ErrExecution, err)
+}
 
 type Authorizer interface {
 	AddAuthorizer(a ParsedAuthorizer)
@@ -26,6 +44,7 @@ type Authorizer interface {
 	AddRule(rule Rule)
 	AddCheck(check Check)
 	AddPolicy(policy Policy)
+	AddScope(scope Scope)
 	Authorize() error
 	Query(rule Rule) (FactSet, error)
 	Biscuit() *Biscuit
@@ -36,16 +55,20 @@ type Authorizer interface {
 }
 
 type authorizer struct {
-	biscuit      *Biscuit
-	baseWorld    *datalog.World
-	world        *datalog.World
-	baseSymbols  *datalog.SymbolTable
-	symbols      *datalog.SymbolTable
-	block_worlds []*datalog.World
+	biscuit     *Biscuit
+	worldOpts   []datalog.WorldOption
+	baseWorld   *datalog.World
+	world       *datalog.World
+	baseSymbols *datalog.SymbolTable
+	symbols     *datalog.SymbolTable
+	publicKeys  *datalog.PublicKeyTable
+	sigRegistry datalog.SignatureRegistry
 
+	facts    []Fact
 	checks   []Check
 	policies []Policy
-	rules    []datalog.Rule
+	rules    []Rule
+	scopes   []Scope
 
 	dirty bool
 }
@@ -54,26 +77,64 @@ var _ Authorizer = (*authorizer)(nil)
 
 type AuthorizerOption func(w *authorizer)
 
+// ExternFunc implements a host-provided extern:: function on an Authorizer.
+// right is nil for unary calls (`$x.extern::name()`).
+type ExternFunc func(left, right Term) (Term, error)
+
 func WithWorldOptions(opts ...datalog.WorldOption) AuthorizerOption {
 	return func(a *authorizer) {
-		a.baseWorld = datalog.NewWorld(opts...)
+		a.worldOpts = append(a.worldOpts, opts...)
 	}
+}
+
+// WithExternFuncs registers host extern:: functions on the Authorizer.
+func WithExternFuncs(funcs map[string]ExternFunc) AuthorizerOption {
+	dlFuncs := make(datalog.ExternFuncs, len(funcs))
+	for name, fn := range funcs {
+		if fn == nil {
+			dlFuncs[name] = nil
+			continue
+		}
+		f := fn
+		dlFuncs[name] = func(syms *datalog.SymbolTable, left, right datalog.Term) (datalog.Term, error) {
+			l, err := fromDatalogID(syms, left)
+			if err != nil {
+				return nil, err
+			}
+			var r Term
+			if right != nil {
+				r, err = fromDatalogID(syms, right)
+				if err != nil {
+					return nil, err
+				}
+			}
+			out, err := f(l, r)
+			if err != nil {
+				return nil, err
+			}
+			if out == nil {
+				return nil, errors.New("biscuit: extern function returned nil term")
+			}
+			return out.convert(syms), nil
+		}
+	}
+	return WithWorldOptions(datalog.WithExternFuncs(dlFuncs))
 }
 
 func NewVerifier(b *Biscuit, opts ...AuthorizerOption) (Authorizer, error) {
 	a := &authorizer{
-		biscuit:      b,
-		baseWorld:    datalog.NewWorld(),
-		baseSymbols:  defaultSymbolTable.Clone(),
-		checks:       []Check{},
-		policies:     []Policy{},
-		block_worlds: []*datalog.World{},
+		biscuit:     b,
+		baseSymbols: defaultSymbolTable.Clone(),
+		publicKeys:  datalog.NewPublicKeyTable(),
+		checks:      []Check{},
+		policies:    []Policy{},
 	}
 
 	for _, opt := range opts {
 		opt(a)
 	}
 
+	a.baseWorld = datalog.NewWorld(a.worldOpts...)
 	a.world = a.baseWorld.Clone()
 	a.symbols = a.baseSymbols.Clone()
 
@@ -97,16 +158,20 @@ func (v *authorizer) AddBlock(block ParsedBlock) {
 	for _, c := range block.Checks {
 		v.AddCheck(c)
 	}
+	for _, s := range block.Scopes {
+		v.AddScope(s)
+	}
 }
 
 func (v *authorizer) AddFact(fact Fact) {
-	v.world.AddFact(fact.convert(v.symbols))
+	v.facts = append(v.facts, fact)
+	if !v.dirty {
+		v.world.AddFactWithOrigin(datalog.NewOrigin(datalog.AuthorizerBlockID), fact.convert(v.symbols))
+	}
 }
 
 func (v *authorizer) AddRule(rule Rule) {
-	dlRule := rule.convert(v.symbols)
-	v.rules = append(v.rules, dlRule)
-	v.world.AddRule(dlRule)
+	v.rules = append(v.rules, rule)
 }
 
 func (v *authorizer) AddCheck(check Check) {
@@ -117,38 +182,99 @@ func (v *authorizer) AddPolicy(policy Policy) {
 	v.policies = append(v.policies, policy)
 }
 
-// load populates the world with the authorizer's rules and the token's
-// authority facts and rules, resetting any previously loaded rules so
-// repeated Authorize or Query calls do not duplicate rules.
+func (v *authorizer) AddScope(scope Scope) {
+	v.scopes = append(v.scopes, scope)
+}
+
+// load populates the origin-tracked world with the authorizer's facts and rules
+// and every block's facts and rules, translating symbols and public keys into
+// a fresh copy of the authorizer's base world and tables.
 func (v *authorizer) load() error {
-	v.world.ResetRules()
-	for _, rule := range v.rules {
-		v.world.AddRule(rule)
+	v.dirty = true
+	v.world = v.baseWorld.Clone()
+	v.symbols = v.baseSymbols.Clone()
+	v.publicKeys = datalog.NewPublicKeyTable()
+	v.sigRegistry = make(datalog.SignatureRegistry)
+
+	authOrigin := datalog.NewOrigin(datalog.AuthorizerBlockID)
+	for _, fact := range v.facts {
+		v.world.AddFactWithOrigin(authOrigin, fact.convert(v.symbols))
 	}
+
+	// Build signature registry in authorizer's public key table.
+	if v.biscuit != nil {
+		for i, blk := range v.biscuit.blocks {
+			if blk.externalKey != nil {
+				idx := v.publicKeys.Insert(*blk.externalKey)
+				v.sigRegistry.Insert(idx, datalog.BlockID(i+1))
+			}
+		}
+	}
+
+	authBlockScopes := convertScopes(v.scopes, v.publicKeys)
+	for _, rule := range v.rules {
+		dlRule := rule.convertWithKeys(v.symbols, v.publicKeys)
+		trusted := datalog.NewTrustedOriginFromScopes(authBlockScopes, dlRule.Scopes, datalog.AuthorizerBlockID, v.sigRegistry)
+		v.world.AddRuleWithOrigin(datalog.AuthorizerBlockID, trusted, dlRule)
+	}
+
 	if v.biscuit == nil || v.biscuit.authority == nil {
 		return nil
 	}
-	// if we load facts from the verifier before
-	// the token's fact and rules, we might get inconsistent symbols
-	// token elements should first be converted to builder elements
-	// with the token's symbol table, then converted back
-	// with the verifier's symbol table
-	for _, fact := range *v.biscuit.authority.facts {
-		f, err := fromDatalogFact(v.biscuit.symbols, fact)
-		if err != nil {
-			return fmt.Errorf("biscuit: verification failed: %s", err)
-		}
-		v.world.AddFact(f.convert(v.symbols))
-	}
 
-	for _, rule := range v.biscuit.authority.rules {
-		r, err := fromDatalogRule(v.biscuit.symbols, rule)
-		if err != nil {
-			return fmt.Errorf("biscuit: verification failed: %s", err)
+	if err := v.loadBlock(0, v.biscuit.authority, v.biscuit.symbols, v.biscuit.publicKeys); err != nil {
+		return err
+	}
+	for i, blk := range v.biscuit.blocks {
+		syms := v.biscuit.symbols
+		pks := v.biscuit.publicKeys
+		if blk.externalSignature != nil {
+			syms = blk.symbols
+			pks = blk.publicKeys
 		}
-		v.world.AddRule(r.convert(v.symbols))
+		if err := v.loadBlock(datalog.BlockID(i+1), blk, syms, pks); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (v *authorizer) loadBlock(blockID datalog.BlockID, blk *Block, srcSyms *datalog.SymbolTable, srcPKs *datalog.PublicKeyTable) error {
+	origin := datalog.NewOrigin(blockID)
+	for _, fact := range *blk.facts {
+		f, err := fromDatalogFact(srcSyms, fact)
+		if err != nil {
+			return fmt.Errorf("biscuit: verification failed: %w", err)
+		}
+		v.world.AddFactWithOrigin(origin, f.convert(v.symbols))
+	}
+
+	blockScopes, err := v.remapScopes(blk.scopes, srcPKs)
+	if err != nil {
+		return fmt.Errorf("biscuit: verification failed: %w", err)
+	}
+
+	for _, rule := range blk.rules {
+		r, err := fromDatalogRuleWithKeys(srcSyms, srcPKs, rule)
+		if err != nil {
+			return fmt.Errorf("biscuit: verification failed: %w", err)
+		}
+		dlRule := r.convertWithKeys(v.symbols, v.publicKeys)
+		trusted := datalog.NewTrustedOriginFromScopes(blockScopes, dlRule.Scopes, blockID, v.sigRegistry)
+		v.world.AddRuleWithOrigin(blockID, trusted, dlRule)
+	}
+	return nil
+}
+
+func (v *authorizer) remapScopes(scopes []datalog.Scope, srcPKs *datalog.PublicKeyTable) ([]datalog.Scope, error) {
+	if len(scopes) == 0 {
+		return nil, nil
+	}
+	high, err := fromDatalogScopes(srcPKs, scopes)
+	if err != nil {
+		return nil, err
+	}
+	return convertScopes(high, v.publicKeys), nil
 }
 
 func (v *authorizer) Authorize() error {
@@ -157,56 +283,70 @@ func (v *authorizer) Authorize() error {
 	}
 
 	if err := v.world.Run(v.symbols); err != nil {
-		return err
+		return wrapRunErr(err)
 	}
-	v.dirty = true
 
 	var errs []error
+	debug := datalog.SymbolDebugger{SymbolTable: v.symbols}
+	authBlockScopes := convertScopes(v.scopes, v.publicKeys)
 
 	for i, check := range v.checks {
-		c := check.convert(v.symbols)
-		successful := false
-		for _, query := range c.Queries {
-			res, err := v.world.QueryRuleWithError(query, v.symbols)
-			if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
-				return err
-			}
-			if err == nil && len(*res) != 0 {
-				successful = true
-				break
-			}
+		c := check.convertWithKeys(v.symbols, v.publicKeys)
+		ok, err := v.world.VerifyCheck(c, authBlockScopes, datalog.AuthorizerBlockID, v.sigRegistry, v.symbols)
+		if err != nil {
+			return wrapRunErr(err)
 		}
-		if !successful {
-			debug := datalog.SymbolDebugger{
-				SymbolTable: v.symbols,
-			}
-			errs = append(errs, fmt.Errorf("failed to verify check #%d: %s", i, debug.Check(c)))
+		if !ok {
+			errs = append(errs, fmt.Errorf("failed to verify check #%d: %s", i, debug.CheckWithKeys(c, v.publicKeys)))
 		}
 	}
 
-	for i, check := range v.biscuit.authority.checks {
-		ch, err := fromDatalogCheck(v.biscuit.symbols, check)
+	if v.biscuit != nil && v.biscuit.authority != nil {
+		authScopes, err := v.remapScopes(v.biscuit.authority.scopes, v.biscuit.publicKeys)
 		if err != nil {
-			return fmt.Errorf("biscuit: verification failed: %s", err)
+			return fmt.Errorf("biscuit: verification failed: %w", err)
 		}
-		c := ch.convert(v.symbols)
+		for i, check := range v.biscuit.authority.checks {
+			ch, err := fromDatalogCheckWithKeys(v.biscuit.symbols, v.biscuit.publicKeys, check)
+			if err != nil {
+				return fmt.Errorf("biscuit: verification failed: %w", err)
+			}
+			c := ch.convertWithKeys(v.symbols, v.publicKeys)
+			ok, err := v.world.VerifyCheck(c, authScopes, 0, v.sigRegistry, v.symbols)
+			if err != nil {
+				return wrapRunErr(err)
+			}
+			if !ok {
+				errs = append(errs, fmt.Errorf("failed to verify block 0 check #%d: %s", i, debug.CheckWithKeys(c, v.publicKeys)))
+			}
+		}
 
-		successful := false
-		for _, query := range c.Queries {
-			res, err := v.world.QueryRuleWithError(query, v.symbols)
-			if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
-				return err
+		for i, block := range v.biscuit.blocks {
+			blockID := datalog.BlockID(i + 1)
+			syms := v.biscuit.symbols
+			pks := v.biscuit.publicKeys
+			if block.externalSignature != nil {
+				syms = block.symbols
+				pks = block.publicKeys
 			}
-			if err == nil && len(*res) != 0 {
-				successful = true
-				break
+			blockScopes, err := v.remapScopes(block.scopes, pks)
+			if err != nil {
+				return fmt.Errorf("biscuit: verification failed: %w", err)
 			}
-		}
-		if !successful {
-			debug := datalog.SymbolDebugger{
-				SymbolTable: v.symbols,
+			for j, check := range block.checks {
+				ch, err := fromDatalogCheckWithKeys(syms, pks, check)
+				if err != nil {
+					return fmt.Errorf("biscuit: verification failed: %w", err)
+				}
+				c := ch.convertWithKeys(v.symbols, v.publicKeys)
+				ok, err := v.world.VerifyCheck(c, blockScopes, blockID, v.sigRegistry, v.symbols)
+				if err != nil {
+					return wrapRunErr(err)
+				}
+				if !ok {
+					errs = append(errs, fmt.Errorf("failed to verify block #%d check #%d: %s", i+1, j, debug.CheckWithKeys(c, v.publicKeys)))
+				}
 			}
-			errs = append(errs, fmt.Errorf("failed to verify block 0 check #%d: %s", i, debug.Check(c)))
 		}
 	}
 
@@ -217,11 +357,13 @@ func (v *authorizer) Authorize() error {
 			break
 		}
 		for _, query := range policy.Queries {
-			res, err := v.world.QueryRuleWithError(query.convert(v.symbols), v.symbols)
-			if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
-				return err
+			dlQuery := query.convertWithKeys(v.symbols, v.publicKeys)
+			trusted := datalog.NewTrustedOriginFromScopes(authBlockScopes, dlQuery.Scopes, datalog.AuthorizerBlockID, v.sigRegistry)
+			matched, err := v.world.QueryMatch(dlQuery, trusted, v.symbols)
+			if err != nil {
+				return wrapRunErr(err)
 			}
-			if err == nil && len(*res) != 0 {
+			if matched {
 				switch policy.Kind {
 				case PolicyKindAllow:
 					policyResult = nil
@@ -235,80 +377,18 @@ func (v *authorizer) Authorize() error {
 		}
 	}
 
-	// remove the rules from the vrifier and authority blocks
-	// so they are not affected by facts created by later blocks
-	v.world.ResetRules()
-
-	for i, block := range v.biscuit.blocks {
-		block_world := v.world.Clone()
-
-		for _, fact := range *block.facts {
-			f, err := fromDatalogFact(v.biscuit.symbols, fact)
-			if err != nil {
-				return fmt.Errorf("biscuit: verification failed: %s", err)
-			}
-			block_world.AddFact(f.convert(v.symbols))
-		}
-
-		for _, rule := range block.rules {
-			r, err := fromDatalogRule(v.biscuit.symbols, rule)
-			if err != nil {
-				return fmt.Errorf("biscuit: verification failed: %s", err)
-			}
-			block_world.AddRule(r.convert(v.symbols))
-		}
-
-		if err := block_world.Run(v.symbols); err != nil {
-			return err
-		}
-
-		for j, check := range block.checks {
-			ch, err := fromDatalogCheck(v.biscuit.symbols, check)
-			if err != nil {
-				return fmt.Errorf("biscuit: verification failed: %s", err)
-			}
-			c := ch.convert(v.symbols)
-
-			successful := false
-			for _, query := range c.Queries {
-				res, err := block_world.QueryRuleWithError(query, v.symbols)
-				if errors.Is(err, datalog.ErrWorldRunLimitTimeout) {
-					return err
-				}
-				if err == nil && len(*res) != 0 {
-					successful = true
-					break
-				}
-			}
-			if !successful {
-				debug := datalog.SymbolDebugger{
-					SymbolTable: v.symbols,
-				}
-				errs = append(errs, fmt.Errorf("failed to verify block #%d check #%d: %s", i+1, j, debug.Check(c)))
-			}
-		}
-
-		block_world.ResetRules()
-		v.block_worlds = append(v.block_worlds, block_world)
-	}
-
 	if len(errs) > 0 {
 		errMsg := make([]string, len(errs))
 		for i, e := range errs {
 			errMsg[i] = e.Error()
 		}
-
 		return fmt.Errorf("biscuit: verification failed: %s", strings.Join(errMsg, ", "))
 	}
 
-	v.baseWorld = v.world.Clone()
-	v.baseSymbols = v.symbols.Clone()
-
 	if policyMatched {
 		return policyResult
-	} else {
-		return ErrNoMatchingPolicy
 	}
+	return ErrNoMatchingPolicy
 }
 
 func (v *authorizer) Query(rule Rule) (FactSet, error) {
@@ -316,13 +396,16 @@ func (v *authorizer) Query(rule Rule) (FactSet, error) {
 		return nil, err
 	}
 	if err := v.world.Run(v.symbols); err != nil {
-		return nil, err
+		return nil, wrapRunErr(err)
 	}
-	v.dirty = true
 
-	facts, err := v.world.QueryRuleWithError(rule.convert(v.symbols), v.symbols)
+	authBlockScopes := convertScopes(v.scopes, v.publicKeys)
+	dlRule := rule.convertWithKeys(v.symbols, v.publicKeys)
+	trusted := datalog.NewTrustedOriginFromScopes(authBlockScopes, dlRule.Scopes, datalog.AuthorizerBlockID, v.sigRegistry)
+
+	facts, err := v.world.QueryRuleWithOrigin(dlRule, trusted, v.symbols)
 	if err != nil {
-		return nil, err
+		return nil, wrapRunErr(err)
 	}
 
 	result := make([]Fact, 0, len(*facts))
@@ -331,7 +414,6 @@ func (v *authorizer) Query(rule Rule) (FactSet, error) {
 		if err != nil {
 			return nil, err
 		}
-
 		result = append(result, *f)
 	}
 
@@ -342,23 +424,49 @@ func (v *authorizer) Biscuit() *Biscuit {
 	return v.biscuit
 }
 
-// Returns the content of the Datalog environment
-// This will be empty until the call to Authorize(), where
-// facts, rules and checks will be evaluated
+// PrintWorld returns the content of the Datalog environment visible to the
+// default authorizer/authority origin.
 func (v *authorizer) PrintWorld() string {
+	syms := v.symbols.Clone()
+	pks := v.publicKeys.Clone()
 	debug := datalog.SymbolDebugger{
-		SymbolTable: v.symbols,
+		SymbolTable: syms,
 	}
-
-	return debug.World(v.world)
+	defaultOrigin := datalog.DefaultTrustedOrigin()
+	var facts []string
+	for _, g := range v.world.OriginFacts() {
+		if !defaultOrigin.Contains(g.Origin) {
+			continue
+		}
+		for _, f := range g.Facts {
+			facts = append(facts, debug.Predicate(f.Predicate))
+		}
+	}
+	var rules []string
+	for _, r := range v.rules {
+		rules = append(rules, debug.RuleWithKeys(r.convertWithKeys(syms, pks), pks))
+	}
+	if v.biscuit != nil && v.biscuit.authority != nil {
+		authDebug := datalog.SymbolDebugger{SymbolTable: v.biscuit.symbols}
+		for _, r := range v.biscuit.authority.rules {
+			rules = append(rules, authDebug.RuleWithKeys(r, v.biscuit.publicKeys))
+		}
+	}
+	sort.Strings(facts)
+	sort.Strings(rules)
+	return fmt.Sprintf("World {{\n\tfacts: %v\n\trules: %v\n}}", facts, rules)
 }
 
 func (v *authorizer) Reset() {
 	v.world = v.baseWorld.Clone()
 	v.symbols = v.baseSymbols.Clone()
+	v.publicKeys = datalog.NewPublicKeyTable()
+	v.sigRegistry = nil
+	v.facts = nil
 	v.rules = nil
 	v.checks = []Check{}
 	v.policies = []Policy{}
+	v.scopes = nil
 	v.dirty = false
 }
 
@@ -368,24 +476,19 @@ func (v *authorizer) LoadPolicies(authorizerPolicies []byte) error {
 		return fmt.Errorf("verifier: failed to load policies: %w", err)
 	}
 
-	switch pbPolicies.GetVersion() {
-	case 3:
-		return v.loadPoliciesV2(pbPolicies)
-	default:
-		return fmt.Errorf("verifier: unsupported policies version %d", pbPolicies.GetVersion())
+	ver := pbPolicies.GetVersion()
+	if ver < MinSchemaVersion || ver > MaxSchemaVersion {
+		return fmt.Errorf("verifier: unsupported policies version %d", ver)
 	}
+	return v.loadPoliciesV2(pbPolicies)
 }
 
-// loadPoliciesV2 adds the facts and the rules of the saved policies to those
-// of the authorizer, and puts their checks and their policies in place of
-// its own. The saved content has its own symbol table: each item is
-// translated to the table of the authorizer, which keeps the symbols of the
-// facts and rules that it already has.
 func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
 	if err := checkUTF8(pbPolicies.Symbols, ""); err != nil {
 		return fmt.Errorf("verifier: load policies v1: %w", err)
 	}
 	symbols := datalog.SymbolTable(pbPolicies.Symbols)
+	publicKeys := datalog.NewPublicKeyTable()
 
 	facts := make([]Fact, len(pbPolicies.Facts))
 	for i, pbFact := range pbPolicies.Facts {
@@ -406,7 +509,7 @@ func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert datalog rule: %w", err)
 		}
-		rule, err := fromDatalogRule(&symbols, *dlRule)
+		rule, err := fromDatalogRuleWithKeys(&symbols, publicKeys, *dlRule)
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert rule: %w", err)
 		}
@@ -419,7 +522,7 @@ func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert datalog check: %w", err)
 		}
-		check, err := fromDatalogCheck(&symbols, *dlCheck)
+		check, err := fromDatalogCheckWithKeys(&symbols, publicKeys, *dlCheck)
 		if err != nil {
 			return fmt.Errorf("verifier: load policies v1: failed to convert check: %w", err)
 		}
@@ -447,8 +550,7 @@ func (v *authorizer) loadPoliciesV2(pbPolicies *pb.AuthorizerPolicies) error {
 			if err != nil {
 				return fmt.Errorf("verifier: load policies v1: failed to convert datalog policy rule: %w", err)
 			}
-
-			rule, err := fromDatalogRule(&symbols, *dlRule)
+			rule, err := fromDatalogRuleWithKeys(&symbols, publicKeys, *dlRule)
 			if err != nil {
 				return fmt.Errorf("verifier: load policies v1: failed to convert policy rule: %w", err)
 			}
@@ -473,11 +575,18 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 	if v.dirty {
 		return nil, errors.New("verifier: can't serialize after world has been run")
 	}
+	if len(v.scopes) > 0 {
+		return nil, errors.New("verifier: cannot serialize authorizer scopes")
+	}
 
 	symbols := v.symbols.Clone()
+	publicKeys := datalog.NewPublicKeyTable()
+	version := MinSchemaVersion
 
-	protoFacts := make([]*pb.Fact, len(*v.world.Facts()))
-	for i, fact := range *v.world.Facts() {
+	facts := *v.world.Facts()
+	protoFacts := make([]*pb.Fact, len(facts))
+	for i, fact := range facts {
+		version = max(version, predMinVersion(fact.Predicate))
 		protoFact, err := tokenFactToProtoFactV2(fact)
 		if err != nil {
 			return nil, fmt.Errorf("verifier: failed to convert fact: %w", err)
@@ -487,7 +596,9 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 
 	protoRules := make([]*pb.Rule, len(v.rules))
 	for i, rule := range v.rules {
-		protoRule, err := tokenRuleToProtoRuleV2(rule)
+		dlRule := rule.convertWithKeys(symbols, publicKeys)
+		version = max(version, ruleMinVersion(dlRule))
+		protoRule, err := tokenRuleToProtoRuleV2(dlRule)
 		if err != nil {
 			return nil, fmt.Errorf("verifier: failed to convert rule: %w", err)
 		}
@@ -496,7 +607,9 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 
 	protoChecks := make([]*pb.Check, len(v.checks))
 	for i, check := range v.checks {
-		protoCheck, err := tokenCheckToProtoCheckV2(check.convert(symbols))
+		dlCheck := check.convertWithKeys(symbols, publicKeys)
+		version = max(version, checkMinVersion(dlCheck))
+		protoCheck, err := tokenCheckToProtoCheckV2(dlCheck)
 		if err != nil {
 			return nil, fmt.Errorf("verifier: failed to convert check: %w", err)
 		}
@@ -519,7 +632,9 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 
 		protoPolicy.Queries = make([]*pb.Rule, len(policy.Queries))
 		for j, rule := range policy.Queries {
-			protoRule, err := tokenRuleToProtoRuleV2(rule.convert(symbols))
+			dlRule := rule.convertWithKeys(symbols, publicKeys)
+			version = max(version, ruleMinVersion(dlRule))
+			protoRule, err := tokenRuleToProtoRuleV2(dlRule)
 			if err != nil {
 				return nil, fmt.Errorf("verifier: failed to convert policy rule: %w", err)
 			}
@@ -529,11 +644,14 @@ func (v *authorizer) SerializePolicies() ([]byte, error) {
 		protoPolicies[i] = protoPolicy
 	}
 
+	if len(*publicKeys) > 0 {
+		return nil, errors.New("verifier: cannot serialize public key scopes")
+	}
+
 	if err := checkUTF8(*symbols, ""); err != nil {
 		return nil, fmt.Errorf("verifier: serialize policies: %w", err)
 	}
 
-	version := MaxSchemaVersion
 	return proto.Marshal(&pb.AuthorizerPolicies{
 		Symbols:  *symbols,
 		Version:  proto.Uint32(version),

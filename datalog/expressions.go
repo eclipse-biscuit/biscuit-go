@@ -18,62 +18,107 @@ import (
 const maxStackSize = 1000
 
 var (
-	ErrExprDivByZero = errors.New("datalog: Div by zero")
-	ErrInt64Overflow = errors.New("datalog: expression overflowed int64")
+	ErrExprDivByZero    = errors.New("datalog: Div by zero")
+	ErrInt64Overflow    = errors.New("datalog: expression overflowed int64")
+	ErrNotBool          = errors.New("datalog: expression did not evaluate to a boolean")
+	ErrShadowedVariable = errors.New("datalog: closure parameter shadows an existing variable")
 )
 
 type Expression []Op
 
+type evalItem struct {
+	term    Term
+	closure *Closure
+}
+
+type evalStack []evalItem
+
+func (s *evalStack) push(v evalItem) error {
+	if len(*s) >= maxStackSize {
+		return errors.New("stack overflow")
+	}
+	*s = append(*s, v)
+	return nil
+}
+
+func (s *evalStack) pop() (evalItem, error) {
+	if len(*s) == 0 {
+		return evalItem{}, errors.New("cannot pop from empty stack")
+	}
+	v := (*s)[len(*s)-1]
+	*s = (*s)[:len(*s)-1]
+	return v, nil
+}
+
 func (e *Expression) Evaluate(values map[Variable]*Term, symbols *SymbolTable) (Term, error) {
-	s := &stack{}
+	return e.evaluate(values, symbols, nil, nil)
+}
+
+// EvaluateWith evaluates e with registered host extern:: functions.
+func (e *Expression) EvaluateWith(values map[Variable]*Term, symbols *SymbolTable, externs ExternFuncs) (Term, error) {
+	return e.evaluate(values, symbols, externs, nil)
+}
+
+func (e *Expression) evaluate(values map[Variable]*Term, symbols *SymbolTable, externs ExternFuncs, budget *runBudget) (Term, error) {
+	s := &evalStack{}
 
 	for _, op := range *e {
+		if err := budget.tick(1); err != nil {
+			return nil, err
+		}
 		switch op.Type() {
 		case OpTypeValue:
 			id := op.(Value).ID
-			switch id.Type() {
-			case TermTypeVariable:
-				idptr, ok := values[id.(Variable)]
-				if !ok {
-					return nil, fmt.Errorf("datalog: expressions: unknown variable %d", id.(Variable))
+			if v, ok := id.(Variable); ok {
+				idptr, exists := values[v]
+				if !exists || idptr == nil {
+					return nil, fmt.Errorf("datalog: expressions: unknown variable %d", v)
 				}
 				id = *idptr
-			default: // do nothing
 			}
-			err := s.Push(id)
-			if err != nil {
+			if err := s.push(evalItem{term: id}); err != nil {
+				return nil, fmt.Errorf("datalog: expressions: stack overflow")
+			}
+		case OpTypeClosure:
+			c := op.(Closure)
+			if err := s.push(evalItem{closure: &c}); err != nil {
 				return nil, fmt.Errorf("datalog: expressions: stack overflow")
 			}
 		case OpTypeUnary:
-			v, err := s.Pop()
+			v, err := s.pop()
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: failed to pop unary value: %w", err)
 			}
-
-			res, err := op.(UnaryOp).Eval(v, symbols)
+			if v.closure != nil {
+				return nil, fmt.Errorf("datalog: expressions: unexpected closure operand for unary op")
+			}
+			uop := op.(UnaryOp)
+			var res Term
+			if ffi, ok := uop.UnaryOpFunc.(Ffi); ok {
+				res, err = externs.call(symbols, ffi.Name, v.term, nil)
+			} else {
+				res, err = uop.Eval(v.term, symbols)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: unary eval failed: %w", err)
 			}
-			err = s.Push(res)
-			if err != nil {
+			if err := s.push(evalItem{term: res}); err != nil {
 				return nil, fmt.Errorf("datalog: expressions: stack overflow")
 			}
 		case OpTypeBinary:
-			right, err := s.Pop()
+			right, err := s.pop()
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: failed to pop binary right value: %w", err)
 			}
-			left, err := s.Pop()
+			left, err := s.pop()
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: failed to pop binary left value: %w", err)
 			}
-
-			res, err := op.(BinaryOp).Eval(left, right, symbols)
+			res, err := evalBinaryItem(op.(BinaryOp), left, right, values, symbols, externs, budget)
 			if err != nil {
 				return nil, fmt.Errorf("datalog: expressions: binary eval failed: %w", err)
 			}
-			err = s.Push(res)
-			if err != nil {
+			if err := s.push(evalItem{term: res}); err != nil {
 				return nil, fmt.Errorf("datalog: expressions: stack overflow")
 			}
 		default:
@@ -81,12 +126,116 @@ func (e *Expression) Evaluate(values map[Variable]*Term, symbols *SymbolTable) (
 		}
 	}
 
-	// after processing all operations, there must be a single value left in the stack
 	if len(*s) != 1 {
 		return nil, fmt.Errorf("datalog: expressions: invalid resulting stack: %#v", *s)
 	}
+	top, err := s.pop()
+	if err != nil {
+		return nil, err
+	}
+	if top.closure != nil {
+		return nil, errors.New("datalog: expressions: expression evaluated to a closure")
+	}
+	return top.term, nil
+}
 
-	return s.Pop()
+func evalBinaryItem(op BinaryOp, left, right evalItem, values map[Variable]*Term, symbols *SymbolTable, externs ExternFuncs, budget *runBudget) (Term, error) {
+	switch op.BinaryOpFunc.Type() {
+	case BinaryLazyAnd, BinaryLazyOr:
+		isAnd := op.BinaryOpFunc.Type() == BinaryLazyAnd
+		name := "LazyOr"
+		if isAnd {
+			name = "LazyAnd"
+		}
+		if left.closure != nil || right.closure == nil || len(right.closure.Params) != 0 {
+			return nil, fmt.Errorf("datalog: %s requires bool left and 0-param closure right", name)
+		}
+		b, ok := left.term.(Bool)
+		if !ok {
+			return nil, fmt.Errorf("datalog: %s requires left Bool, got %T", name, left.term)
+		}
+		if bool(b) != isAnd {
+			return b, nil
+		}
+		res, err := right.closure.Ops.evaluate(values, symbols, externs, budget)
+		if err != nil {
+			return nil, err
+		}
+		rb, ok := res.(Bool)
+		if !ok {
+			return nil, fmt.Errorf("datalog: %s closure must return Bool, got %T", name, res)
+		}
+		return rb, nil
+
+	case BinaryTryOr:
+		if left.closure == nil || len(left.closure.Params) != 0 || right.closure != nil {
+			return nil, errors.New("datalog: TryOr requires 0-param closure left and value right")
+		}
+		res, err := left.closure.Ops.evaluate(values, symbols, externs, budget)
+		if err != nil {
+			if errors.Is(err, ErrWorldRunLimitTimeout) {
+				return nil, err
+			}
+			return right.term, nil
+		}
+		return res, nil
+
+	case BinaryAll, BinaryAny:
+		if left.closure != nil || right.closure == nil || len(right.closure.Params) != 1 {
+			return nil, errors.New("datalog: All/Any requires collection left and 1-param closure right")
+		}
+		param := right.closure.Params[0]
+		if _, exists := values[param]; exists {
+			return nil, ErrShadowedVariable
+		}
+		var elems []Term
+		switch col := left.term.(type) {
+		case Set:
+			elems = col
+		case Array:
+			elems = col
+		case Map:
+			entries := NewMap(col...)
+			elems = make([]Term, len(entries))
+			for i, e := range entries {
+				elems[i] = Array{e.Key, e.Value}
+			}
+		default:
+			return nil, fmt.Errorf("datalog: All/Any requires Set, Array, or Map left, got %T", left.term)
+		}
+		isAll := op.BinaryOpFunc.Type() == BinaryAll
+		child := make(map[Variable]*Term, len(values)+1)
+		for k, v := range values {
+			child[k] = v
+		}
+		for _, elt := range elems {
+			e := elt
+			child[param] = &e
+			res, err := right.closure.Ops.evaluate(child, symbols, externs, budget)
+			if err != nil {
+				return nil, err
+			}
+			b, ok := res.(Bool)
+			if !ok {
+				return nil, fmt.Errorf("datalog: All/Any closure must return Bool, got %T", res)
+			}
+			if isAll && !bool(b) {
+				return Bool(false), nil
+			}
+			if !isAll && bool(b) {
+				return Bool(true), nil
+			}
+		}
+		return Bool(isAll), nil
+	}
+
+	if left.closure != nil || right.closure != nil {
+		return nil, errors.New("datalog: unexpected closure operand")
+	}
+	if ffi, ok := op.BinaryOpFunc.(FfiBinary); ok {
+		return externs.call(symbols, ffi.Name, left.term, right.term)
+	}
+	return op.Eval(left.term, right.term, symbols)
 }
 
 func (e *Expression) Print(symbols *SymbolTable) string {
@@ -98,12 +247,34 @@ func (e *Expression) Print(symbols *SymbolTable) string {
 			if err := s.Push(SymbolDebugger{SymbolTable: symbols}.Term(op.(Value).ID)); err != nil {
 				return "<invalid expression: stack overflow>"
 			}
+		case OpTypeClosure:
+			c := op.(Closure)
+			body := c.Ops.Print(symbols)
+			var printed string
+			if len(c.Params) == 0 {
+				printed = body
+			} else {
+				params := make([]string, len(c.Params))
+				for i, p := range c.Params {
+					params[i] = "$" + symbols.Var(p)
+				}
+				printed = fmt.Sprintf("%s -> %s", strings.Join(params, ", "), body)
+			}
+			if err := s.Push(printed); err != nil {
+				return "<invalid expression: stack overflow>"
+			}
 		case OpTypeUnary:
 			v, err := s.Pop()
 			if err != nil {
 				return "<invalid expression: unary operation failed to pop value>"
 			}
-			res := op.(UnaryOp).Print(v)
+			uop := op.(UnaryOp)
+			var res string
+			if ffi, ok := uop.UnaryOpFunc.(Ffi); ok {
+				res = fmt.Sprintf("%s.extern::%s()", v, symbols.Str(ffi.Name))
+			} else {
+				res = uop.Print(v)
+			}
 			err = s.Push(res)
 			if err != nil {
 				return "<invalid expression: stack overflow>"
@@ -117,7 +288,13 @@ func (e *Expression) Print(symbols *SymbolTable) string {
 			if err != nil {
 				return "<invalid expression: binary operation failed to pop left value>"
 			}
-			res := op.(BinaryOp).Print(left, right)
+			bop := op.(BinaryOp)
+			var res string
+			if ffi, ok := bop.BinaryOpFunc.(FfiBinary); ok {
+				res = fmt.Sprintf("%s.extern::%s(%s)", left, symbols.Str(ffi.Name), right)
+			} else {
+				res = bop.Print(left, right)
+			}
 			err = s.Push(res)
 			if err != nil {
 				return "<invalid expression: stack overflow>"
@@ -144,6 +321,7 @@ const (
 	OpTypeValue OpType = iota
 	OpTypeUnary
 	OpTypeBinary
+	OpTypeClosure
 )
 
 type Op interface {
@@ -156,6 +334,16 @@ type Value struct {
 
 func (v Value) Type() OpType {
 	return OpTypeValue
+}
+
+// Closure is a deferred expression with optional parameter bindings (datalog v3.3).
+type Closure struct {
+	Params []Variable
+	Ops    Expression
+}
+
+func (Closure) Type() OpType {
+	return OpTypeClosure
 }
 
 type UnaryOp struct {
@@ -174,6 +362,8 @@ func (op UnaryOp) Print(value string) string {
 		out = fmt.Sprintf("(%s)", value)
 	case UnaryLength:
 		out = fmt.Sprintf("%s.length()", value)
+	case UnaryTypeOf:
+		out = fmt.Sprintf("%s.type()", value)
 	default:
 		out = fmt.Sprintf("unknown(%s)", value)
 	}
@@ -191,6 +381,8 @@ const (
 	UnaryNegate UnaryOpType = iota
 	UnaryParens
 	UnaryLength
+	UnaryTypeOf
+	UnaryFfi
 )
 
 // Negate returns the negation of a value.
@@ -224,6 +416,14 @@ func (Parens) Eval(value Term, _ *SymbolTable) (Term, error) {
 	return value, nil
 }
 
+func lookupString(symbols *SymbolTable, sym String) (string, error) {
+	s, ok := symbols.Lookup(uint64(sym))
+	if !ok {
+		return "", fmt.Errorf("%w: %d", ErrUnknownSymbol, sym)
+	}
+	return s, nil
+}
+
 // Length returns the length of a value.
 // It accepts String, Bytes and Set
 type Length struct{}
@@ -235,16 +435,55 @@ func (Length) Eval(value Term, symbols *SymbolTable) (Term, error) {
 	var out Term
 	switch value.Type() {
 	case TermTypeString:
-		str := symbols.Str(value.(String))
+		str, err := lookupString(symbols, value.(String))
+		if err != nil {
+			return nil, err
+		}
 		out = Integer(len(str))
 	case TermTypeBytes:
 		out = Integer(len(value.(Bytes)))
 	case TermTypeSet:
-		out = Integer(len(value.(Set)))
+		out = Integer(len(NewSet(value.(Set)...)))
+	case TermTypeArray:
+		out = Integer(len(value.(Array)))
+	case TermTypeMap:
+		out = Integer(len(NewMap(value.(Map)...)))
 	default:
 		return nil, fmt.Errorf("datalog: unexpected Length value type: %d", value.Type())
 	}
 	return out, nil
+}
+
+// TypeOf returns the Datalog type name of value as a String symbol.
+type TypeOf struct{}
+
+func (TypeOf) Type() UnaryOpType { return UnaryTypeOf }
+func (TypeOf) Eval(value Term, symbols *SymbolTable) (Term, error) {
+	if symbols == nil {
+		return nil, errors.New("datalog: nil symbol table")
+	}
+	switch value.Type() {
+	case TermTypeInteger:
+		return symbols.Insert("integer"), nil
+	case TermTypeString:
+		return symbols.Insert("string"), nil
+	case TermTypeDate:
+		return symbols.Insert("date"), nil
+	case TermTypeBytes:
+		return symbols.Insert("bytes"), nil
+	case TermTypeBool:
+		return symbols.Insert("bool"), nil
+	case TermTypeSet:
+		return symbols.Insert("set"), nil
+	case TermTypeNull:
+		return symbols.Insert("null"), nil
+	case TermTypeArray:
+		return symbols.Insert("array"), nil
+	case TermTypeMap:
+		return symbols.Insert("map"), nil
+	default:
+		return nil, fmt.Errorf("datalog: unexpected TypeOf value type: %d", value.Type())
+	}
 }
 
 type BinaryOp struct {
@@ -266,7 +505,7 @@ func (op BinaryOp) Print(left, right string) string {
 	case BinaryGreaterOrEqual:
 		out = fmt.Sprintf("%s >= %s", left, right)
 	case BinaryEqual:
-		out = fmt.Sprintf("%s == %s", left, right)
+		out = fmt.Sprintf("%s === %s", left, right)
 	case BinaryContains:
 		out = fmt.Sprintf("%s.contains(%s)", left, right)
 	case BinaryPrefix:
@@ -291,6 +530,30 @@ func (op BinaryOp) Print(left, right string) string {
 		out = fmt.Sprintf("%s.intersection(%s)", left, right)
 	case BinaryUnion:
 		out = fmt.Sprintf("%s.union(%s)", left, right)
+	case BinaryNotEqual:
+		out = fmt.Sprintf("%s !== %s", left, right)
+	case BinaryBitwiseAnd:
+		out = fmt.Sprintf("%s & %s", left, right)
+	case BinaryBitwiseOr:
+		out = fmt.Sprintf("%s | %s", left, right)
+	case BinaryBitwiseXor:
+		out = fmt.Sprintf("%s ^ %s", left, right)
+	case BinaryHeterogeneousEqual:
+		out = fmt.Sprintf("%s == %s", left, right)
+	case BinaryHeterogeneousNotEqual:
+		out = fmt.Sprintf("%s != %s", left, right)
+	case BinaryLazyAnd:
+		out = fmt.Sprintf("%s && %s", left, right)
+	case BinaryLazyOr:
+		out = fmt.Sprintf("%s || %s", left, right)
+	case BinaryAll:
+		out = fmt.Sprintf("%s.all(%s)", left, right)
+	case BinaryAny:
+		out = fmt.Sprintf("%s.any(%s)", left, right)
+	case BinaryTryOr:
+		out = fmt.Sprintf("%s.try_or(%s)", left, right)
+	case BinaryGet:
+		out = fmt.Sprintf("%s.get(%s)", left, right)
 	default:
 		out = fmt.Sprintf("unknown(%s, %s)", left, right)
 	}
@@ -322,6 +585,19 @@ const (
 	BinaryOr
 	BinaryIntersection
 	BinaryUnion
+	BinaryNotEqual
+	BinaryBitwiseAnd
+	BinaryBitwiseOr
+	BinaryBitwiseXor
+	BinaryHeterogeneousEqual
+	BinaryHeterogeneousNotEqual
+	BinaryLazyAnd
+	BinaryLazyOr
+	BinaryAll
+	BinaryAny
+	BinaryTryOr
+	BinaryGet
+	BinaryFfi
 )
 
 // LessThan returns true when left is less than right.
@@ -448,6 +724,9 @@ func (Equal) Eval(left Term, right Term, _ *SymbolTable) (Term, error) {
 	case TermTypeDate:
 	case TermTypeBool:
 	case TermTypeSet:
+	case TermTypeNull:
+	case TermTypeArray:
+	case TermTypeMap:
 
 	default:
 		return nil, fmt.Errorf("datalog: unexpected Equal value type: %d", left.Type())
@@ -465,55 +744,43 @@ func (Contains) Type() BinaryOpType {
 	return BinaryContains
 }
 func (Contains) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
-	sleft, ok := left.(String)
-	if ok {
+	switch l := left.(type) {
+	case String:
 		sright, ok := right.(String)
 		if !ok {
 			return nil, fmt.Errorf("datalog: Contains requires right value to be a String, got %T", right)
 		}
-
-		return Bool(strings.Contains(symbols.Str(sleft), symbols.Str(sright))), nil
-	}
-
-	switch right.Type() {
-	case TermTypeInteger:
-	case TermTypeBytes:
-	case TermTypeString:
-	case TermTypeDate:
-	case TermTypeBool:
-	case TermTypeSet:
-
-	default:
-		return nil, fmt.Errorf("datalog: unexpected Contains right value type: %d", right.Type())
-	}
-
-	set, ok := left.(Set)
-	if !ok {
-		return nil, errors.New("datalog: Contains left value must be a Set")
-	}
-
-	rhsset, ok := right.(Set)
-
-	if ok {
-		for _, rhselt := range rhsset {
-			rhsinlhs := false
-			for _, lhselt := range set {
-				if lhselt.Equal(rhselt) {
-					rhsinlhs = true
+		ls, err := lookupString(symbols, l)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := lookupString(symbols, sright)
+		if err != nil {
+			return nil, err
+		}
+		return Bool(strings.Contains(ls, rs)), nil
+	case Array:
+		return Bool(slices.ContainsFunc(l, right.Equal)), nil
+	case Map:
+		return Bool(IsMapKey(right) && l.ContainsKey(right)), nil
+	case Set:
+		switch right.Type() {
+		case TermTypeInteger, TermTypeBytes, TermTypeString, TermTypeDate, TermTypeBool, TermTypeSet, TermTypeNull, TermTypeArray, TermTypeMap:
+		default:
+			return nil, fmt.Errorf("datalog: unexpected Contains right value type: %d", right.Type())
+		}
+		if rhsset, ok := right.(Set); ok {
+			for _, elt := range rhsset {
+				if !l.contains(elt) {
+					return Bool(false), nil
 				}
 			}
-			if !rhsinlhs {
-				return Bool(false), nil
-			}
+			return Bool(true), nil
 		}
-		return Bool(true), nil
+		return Bool(l.contains(right)), nil
+	default:
+		return nil, errors.New("datalog: Contains left value must be a Set")
 	}
-
-	if slices.ContainsFunc(set, right.Equal) {
-		return Bool(true), nil
-	}
-
-	return Bool(false), nil
 }
 
 // Intersection returns the intersection of two sets
@@ -564,36 +831,65 @@ func (Prefix) Type() BinaryOpType {
 	return BinaryPrefix
 }
 func (Prefix) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
+	if aleft, ok := left.(Array); ok {
+		aright, ok := right.(Array)
+		if !ok {
+			return nil, fmt.Errorf("datalog: Prefix requires right value to be an Array, got %T", right)
+		}
+		return Bool(aleft.HasPrefix(aright)), nil
+	}
 	sleft, ok := left.(String)
 	if !ok {
-		return nil, fmt.Errorf("datalog: Prefix requires left value to be a String, got %T", left)
+		return nil, fmt.Errorf("datalog: Prefix requires left value to be a String or Array, got %T", left)
 	}
 	sright, ok := right.(String)
 	if !ok {
 		return nil, fmt.Errorf("datalog: Prefix requires right value to be a String, got %T", right)
 	}
 
-	return Bool(strings.HasPrefix(symbols.Str(sleft), symbols.Str(sright))), nil
+	ls, err := lookupString(symbols, sleft)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := lookupString(symbols, sright)
+	if err != nil {
+		return nil, err
+	}
+	return Bool(strings.HasPrefix(ls, rs)), nil
 }
 
-// Suffix returns true when the left string ends with the right string.
-// left and right must be String.
+// Suffix returns true when left ends with right (String or Array).
 type Suffix struct{}
 
 func (Suffix) Type() BinaryOpType {
 	return BinarySuffix
 }
 func (Suffix) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
+	if aleft, ok := left.(Array); ok {
+		aright, ok := right.(Array)
+		if !ok {
+			return nil, fmt.Errorf("datalog: Suffix requires right value to be an Array, got %T", right)
+		}
+		return Bool(aleft.HasSuffix(aright)), nil
+	}
 	sleft, ok := left.(String)
 	if !ok {
-		return nil, fmt.Errorf("datalog: Suffix requires left value to be a String, got %T", left)
+		return nil, fmt.Errorf("datalog: Suffix requires left value to be a String or Array, got %T", left)
 	}
 	sright, ok := right.(String)
 	if !ok {
 		return nil, fmt.Errorf("datalog: Suffix requires right value to be a String, got %T", right)
 	}
 
-	return Bool(strings.HasSuffix(symbols.Str(sleft), symbols.Str(sright))), nil
+	ls, err := lookupString(symbols, sleft)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := lookupString(symbols, sright)
+	if err != nil {
+		return nil, err
+	}
+	return Bool(strings.HasSuffix(ls, rs)), nil
 }
 
 // Regex returns true when the right string is a regexp and left matches against it.
@@ -613,11 +909,19 @@ func (Regex) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 		return nil, fmt.Errorf("datalog: Regex requires right value to be a String, got %T", right)
 	}
 
-	re, err := regexp.Compile(symbols.Str(sright))
+	ls, err := lookupString(symbols, sleft)
 	if err != nil {
-		return nil, fmt.Errorf("datalog: invalid regex: %q: %v", right, err)
+		return nil, err
 	}
-	return Bool(re.Match([]byte(symbols.Str(sleft)))), nil
+	rs, err := lookupString(symbols, sright)
+	if err != nil {
+		return nil, err
+	}
+	re, err := regexp.Compile(rs)
+	if err != nil {
+		return Bool(false), nil
+	}
+	return Bool(re.Match([]byte(ls))), nil
 }
 
 // Add performs the addition of left + right and returns the result.
@@ -634,8 +938,18 @@ func (Add) Eval(left Term, right Term, symbols *SymbolTable) (Term, error) {
 		if !ok {
 			return nil, fmt.Errorf("datalog: Add requires right value to be a String, got %T", right)
 		}
-
-		s := symbols.Insert(symbols.Str(sleft) + symbols.Str(sright))
+		ls, err := lookupString(symbols, sleft)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := lookupString(symbols, sright)
+		if err != nil {
+			return nil, err
+		}
+		if symbols == nil {
+			return nil, errors.New("datalog: nil symbol table")
+		}
+		s := symbols.Insert(ls + rs)
 		return s, nil
 	}
 
@@ -783,27 +1097,116 @@ func (Or) Eval(left Term, right Term, _ *SymbolTable) (Term, error) {
 	return Bool(bleft || bright), nil
 }
 
-type stack []Term
+// NotEqual returns true when left and right have the same type and are not equal.
+type NotEqual struct{}
 
-func (s *stack) Push(v Term) error {
-	if len(*s) >= maxStackSize {
-		return errors.New("stack overflow")
+func (NotEqual) Type() BinaryOpType { return BinaryNotEqual }
+func (NotEqual) Eval(left, right Term, syms *SymbolTable) (Term, error) {
+	eq, err := (Equal{}).Eval(left, right, syms)
+	if err != nil {
+		return nil, err
 	}
-
-	*s = append(*s, v)
-
-	return nil
+	return !eq.(Bool), nil
 }
 
-func (s *stack) Pop() (Term, error) {
-	if len(*s) == 0 {
-		return nil, errors.New("cannot pop from empty stack")
+// BitwiseAnd performs bitwise AND on two Integers.
+type BitwiseAnd struct{}
+
+func (BitwiseAnd) Type() BinaryOpType { return BinaryBitwiseAnd }
+func (BitwiseAnd) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	a, ok := left.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseAnd requires left Integer, got %T", left)
 	}
+	b, ok := right.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseAnd requires right Integer, got %T", right)
+	}
+	return a & b, nil
+}
 
-	e := (*s)[len(*s)-1]
-	*s = (*s)[:len(*s)-1]
+// BitwiseOr performs bitwise OR on two Integers.
+type BitwiseOr struct{}
 
-	return e, nil
+func (BitwiseOr) Type() BinaryOpType { return BinaryBitwiseOr }
+func (BitwiseOr) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	a, ok := left.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseOr requires left Integer, got %T", left)
+	}
+	b, ok := right.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseOr requires right Integer, got %T", right)
+	}
+	return a | b, nil
+}
+
+// BitwiseXor performs bitwise XOR on two Integers.
+type BitwiseXor struct{}
+
+func (BitwiseXor) Type() BinaryOpType { return BinaryBitwiseXor }
+func (BitwiseXor) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	a, ok := left.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseXor requires left Integer, got %T", left)
+	}
+	b, ok := right.(Integer)
+	if !ok {
+		return nil, fmt.Errorf("datalog: BitwiseXor requires right Integer, got %T", right)
+	}
+	return a ^ b, nil
+}
+
+// HeterogeneousEqual returns true if left and right have the same type and value,
+// and false (without error) on type mismatch.
+type HeterogeneousEqual struct{}
+
+func (HeterogeneousEqual) Type() BinaryOpType { return BinaryHeterogeneousEqual }
+func (HeterogeneousEqual) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	return Bool(left.Equal(right)), nil
+}
+
+// HeterogeneousNotEqual is the negation of HeterogeneousEqual.
+type HeterogeneousNotEqual struct{}
+
+func (HeterogeneousNotEqual) Type() BinaryOpType { return BinaryHeterogeneousNotEqual }
+func (HeterogeneousNotEqual) Eval(left, right Term, _ *SymbolTable) (Term, error) {
+	return Bool(!left.Equal(right)), nil
+}
+
+type LazyAnd struct{}
+
+func (LazyAnd) Type() BinaryOpType { return BinaryLazyAnd }
+func (LazyAnd) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: LazyAnd requires closure operand")
+}
+
+type LazyOr struct{}
+
+func (LazyOr) Type() BinaryOpType { return BinaryLazyOr }
+func (LazyOr) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: LazyOr requires closure operand")
+}
+
+type All struct{}
+
+func (All) Type() BinaryOpType { return BinaryAll }
+func (All) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: All requires closure operand")
+}
+
+type Any struct{}
+
+func (Any) Type() BinaryOpType { return BinaryAny }
+func (Any) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: Any requires closure operand")
+}
+
+type TryOr struct{}
+
+func (TryOr) Type() BinaryOpType { return BinaryTryOr }
+func (TryOr) Eval(_, _ Term, _ *SymbolTable) (Term, error) {
+	return nil, errors.New("datalog: TryOr requires closure operand")
 }
 
 type stringstack []string

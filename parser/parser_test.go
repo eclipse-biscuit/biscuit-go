@@ -25,7 +25,7 @@ type testCase struct {
 func getFactTestCases() []testCase {
 	return []testCase{
 		{
-			Input: `right("/a/file1.txt", "read", ["read", "/a/file2.txt"])`,
+			Input: `right("/a/file1.txt", "read", {"read", "/a/file2.txt"})`,
 			Expected: biscuit.Fact{
 				Predicate: biscuit.Predicate{
 					Name: "right",
@@ -54,7 +54,7 @@ func getFactTestCases() []testCase {
 			ExpectFailure: true,
 		},
 		{
-			Input:         `right("/a/file1.txt", [$0])`,
+			Input:         `right("/a/file1.txt", {$0})`,
 			ExpectFailure: true,
 		},
 		{
@@ -202,7 +202,7 @@ func getRuleTestCases() []testCase {
 			ExpectFailure: true,
 		},
 		{
-			Input: `rule1("a") <- body1("b"), $0 > 0, $1 < 1, $2 >= 2, $3 <= 3, $4 == 4, [1, 2, 3].contains($5), ![4,5,6].contains($6)`,
+			Input: `rule1("a") <- body1("b"), $0 > 0, $1 < 1, $2 >= 2, $3 <= 3, $4 == 4, {1, 2, 3}.contains($5), !{4,5,6}.contains($6)`,
 			Expected: biscuit.Rule{
 				Head: biscuit.Predicate{
 					Name: "rule1",
@@ -236,7 +236,7 @@ func getRuleTestCases() []testCase {
 					{
 						biscuit.Value{Term: biscuit.Variable("4")},
 						biscuit.Value{Term: biscuit.Integer(4)},
-						biscuit.BinaryEqual,
+						biscuit.BinaryHeterogeneousEqual,
 					},
 					{
 						biscuit.Value{Term: biscuit.Set{biscuit.Integer(1), biscuit.Integer(2), biscuit.Integer(3)}},
@@ -253,7 +253,7 @@ func getRuleTestCases() []testCase {
 			},
 		},
 		{
-			Input: `rule1("a") <- body1("b"), $0 == "abc", $1.starts_with("def"), $2.ends_with("ghi"), $3.matches("file[0-9]+.txt"), ["a","b"].contains($4), !["c", "d"].contains($5)`,
+			Input: `rule1("a") <- body1("b"), $0 == "abc", $1.starts_with("def"), $2.ends_with("ghi"), $3.matches("file[0-9]+.txt"), {"a","b"}.contains($4), !{"c", "d"}.contains($5)`,
 			Expected: biscuit.Rule{
 				Head: biscuit.Predicate{
 					Name: "rule1",
@@ -267,7 +267,7 @@ func getRuleTestCases() []testCase {
 					{
 						biscuit.Value{Term: biscuit.Variable("0")},
 						biscuit.Value{Term: biscuit.String("abc")},
-						biscuit.BinaryEqual,
+						biscuit.BinaryHeterogeneousEqual,
 					},
 					{
 						biscuit.Value{Term: biscuit.Variable("1")},
@@ -299,7 +299,7 @@ func getRuleTestCases() []testCase {
 			},
 		},
 		{
-			Input: `rule1("a") <- body1("b"), ["a", "b"].contains($0), !["c", "d"].contains($1)`,
+			Input: `rule1("a") <- body1("b"), {"a", "b"}.contains($0), !{"c", "d"}.contains($1)`,
 			Expected: biscuit.Rule{
 				Head: biscuit.Predicate{
 					Name: "rule1",
@@ -353,13 +353,13 @@ func getRuleTestCases() []testCase {
 					{
 						biscuit.Value{Term: biscuit.Variable("0")},
 						biscuit.Value{Term: biscuit.Bytes([]byte{0x41, 0x41, 0x41, 0x41})},
-						biscuit.BinaryEqual,
+						biscuit.BinaryHeterogeneousEqual,
 					},
 				},
 			},
 		},
 		{
-			Input: `rule1("a") <- body1($0, $1), ["abc", "def"].contains($0), ! [41, 42].contains($1)`,
+			Input: `rule1("a") <- body1($0, $1), {"abc", "def"}.contains($0), ! {41, 42}.contains($1)`,
 			Expected: biscuit.Rule{
 				Head: biscuit.Predicate{
 					Name: "rule1",
@@ -424,10 +424,12 @@ func getRuleTestCases() []testCase {
 				Expressions: []biscuit.Expression{
 					{
 						biscuit.Value{Term: biscuit.Bool(true)},
-						biscuit.Value{Term: biscuit.Bool(false)},
-						biscuit.Value{Term: biscuit.Bool(true)},
-						biscuit.BinaryAnd,
-						biscuit.BinaryOr,
+						biscuit.Closure{Body: biscuit.Expression{
+							biscuit.Value{Term: biscuit.Bool(false)},
+							biscuit.Closure{Body: biscuit.Expression{biscuit.Value{Term: biscuit.Bool(true)}}},
+							biscuit.BinaryLazyAnd,
+						}},
+						biscuit.BinaryLazyOr,
 					},
 				},
 			},
@@ -485,7 +487,7 @@ func getRuleTestCases() []testCase {
 func getCheckTestCases() []testCase {
 	return []testCase{
 		{
-			Input: `check if parent("a", "b"), parent("b", "c"), [1,2,3].contains($0) or right("read", "/a/file1.txt")`,
+			Input: `check if parent("a", "b"), parent("b", "c"), {1,2,3}.contains($0) or right("read", "/a/file1.txt")`,
 			Expected: biscuit.Check{
 				Queries: []biscuit.Rule{
 					{
@@ -688,7 +690,7 @@ func TestExpressionTermErrors(t *testing.T) {
 		{"unbound param in check", func() error { _, err := p.Check(`check if resource($r), $r == {missing}`, nil); return err }},
 		{"unbound param in rule", func() error { _, err := p.Rule(`ok($r) <- resource($r), $r == {missing}`, nil); return err }},
 		{"unbound param in policy", func() error { _, err := p.Policy(`allow if resource($r), $r == {missing}`, nil); return err }},
-		{"variable in set inside expression", func() error { _, err := p.Check(`check if resource($r), [$r].contains("a")`, nil); return err }},
+		{"variable in set inside expression", func() error { _, err := p.Check(`check if resource($r), {$r}.contains("a")`, nil); return err }},
 		{"invalid date in expression", func() error { _, err := p.Check(`check if time($t), $t < 2025-99-99T00:00:00Z`, nil); return err }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -777,14 +779,14 @@ func TestParserRejectsMalformedConstructs(t *testing.T) {
 
 	t.Run("invalid sets", func(t *testing.T) {
 		for _, src := range []string{
-			`a([[1]])`,
-			`a([1, "x"])`,
+			`a({{1}})`,
+			`a({1, "x"})`,
 		} {
 			if _, err := p.Fact(src, nil); err == nil {
 				t.Fatalf("Fact(%q): expected error, got nil", src)
 			}
 		}
-		if _, err := p.Fact(`a([{s}])`, ParametersMap{"s": biscuit.Set{biscuit.Integer(1)}}); err == nil {
+		if _, err := p.Fact(`a({{s}})`, ParametersMap{"s": biscuit.Set{biscuit.Integer(1)}}); err == nil {
 			t.Fatal("Fact with nested set parameter: expected error, got nil")
 		}
 	})
@@ -796,8 +798,8 @@ func TestParserRejectsMalformedConstructs(t *testing.T) {
 			`check if "a".starts_with()`,
 			`check if "a".ends_with()`,
 			`check if "a".matches()`,
-			`check if ["a"].union()`,
-			`check if ["a"].intersection()`,
+			`check if {"a"}.union()`,
+			`check if {"a"}.intersection()`,
 		} {
 			if _, err := p.Check(src, nil); err == nil {
 				t.Fatalf("Check(%q): expected error, got nil", src)

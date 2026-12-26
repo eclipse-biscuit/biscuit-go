@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
+	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestAuthorizerAppliesOptions(t *testing.T) {
@@ -284,7 +286,7 @@ func TestVerifierSerializeLoad(t *testing.T) {
 	require.NoError(t, v2.LoadPolicies(s))
 
 	require.Equal(t, v1.(*authorizer).world.Facts(), v2.(*authorizer).world.Facts())
-	require.Equal(t, v1.(*authorizer).world.Rules(), v2.(*authorizer).world.Rules())
+	require.Equal(t, v1.(*authorizer).rules, v2.(*authorizer).rules)
 	require.Equal(t, v1.(*authorizer).checks, v2.(*authorizer).checks)
 	require.Equal(t, v1.(*authorizer).policies, v2.(*authorizer).policies)
 }
@@ -475,5 +477,187 @@ func TestAuthorizerReuseNoDuplicateRules(t *testing.T) {
 	}
 	if got := len(a.(*authorizer).world.Rules()); got != 2 {
 		t.Fatalf("rules after Reset + Query = %d, want 2 (first_run must not persist)", got)
+	}
+}
+
+func TestAuthorizerQueryWrapsExecutionError(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := tok.Authorizer(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.Query(Rule{
+		Head: Predicate{Name: "q"},
+		Expressions: []Expression{
+			{Value{Integer(1)}, Value{Integer(0)}, BinaryDiv},
+		},
+	})
+	if !errors.Is(err, ErrExecution) {
+		t.Fatalf("Query(1/0) err = %v, want errors.Is %v", err, ErrExecution)
+	}
+}
+
+func TestSerializePoliciesVersion(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		configure   func(Authorizer)
+		wantVersion uint32
+	}{
+		{
+			name:        "v3 baseline",
+			configure:   func(a Authorizer) { a.AddPolicy(DefaultAllowPolicy) },
+			wantVersion: 3,
+		},
+		{
+			name: "v4 bitwise op in check",
+			configure: func(a Authorizer) {
+				a.AddCheck(Check{Queries: []Rule{{
+					Expressions: []Expression{{Value{Integer(1)}, Value{Integer(2)}, BinaryNotEqual}},
+				}}})
+			},
+			wantVersion: 4,
+		},
+		{
+			name: "v6 heterogeneous equal in policy",
+			configure: func(a Authorizer) {
+				a.AddPolicy(Policy{
+					Kind: PolicyKindAllow,
+					Queries: []Rule{{
+						Expressions: []Expression{{Value{Integer(1)}, Value{Integer(1)}, BinaryHeterogeneousEqual}},
+					}},
+				})
+			},
+			wantVersion: 6,
+		},
+		{
+			name: "v6 null fact",
+			configure: func(a Authorizer) {
+				a.AddFact(Fact{Predicate{Name: "empty", IDs: []Term{Null{}}}})
+			},
+			wantVersion: 6,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := tok.Authorizer(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.configure(a)
+			raw, err := a.SerializePolicies()
+			if err != nil {
+				t.Fatalf("SerializePolicies: %v", err)
+			}
+			var pbPol pb.AuthorizerPolicies
+			if err := proto.Unmarshal(raw, &pbPol); err != nil {
+				t.Fatalf("Unmarshal AuthorizerPolicies: %v", err)
+			}
+			if got := pbPol.GetVersion(); got != tc.wantVersion {
+				t.Fatalf("AuthorizerPolicies.Version = %d, want %d", got, tc.wantVersion)
+			}
+		})
+	}
+}
+
+func TestAuthorizerWithExternFuncs(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := []AuthorizerOption{
+		WithExternFuncs(map[string]ExternFunc{
+			"is_even": func(left, _ Term) (Term, error) {
+				n, ok := left.(Integer)
+				if !ok {
+					return nil, errors.New("expected int")
+				}
+				return Bool(n%2 == 0), nil
+			},
+			"nil_term": func(_, _ Term) (Term, error) {
+				return nil, nil
+			},
+		}),
+		WithExternFuncs(map[string]ExternFunc{
+			"sum_eq": func(left, right Term) (Term, error) {
+				return Bool(left.(Integer)+right.(Integer) == 10), nil
+			},
+		}),
+	}
+
+	tests := []struct {
+		name      string
+		expr      Expression
+		wantErrIs error
+	}{
+		{
+			name: "composed unary and binary externs succeed",
+			expr: Expression{
+				Value{Integer(4)},
+				ExternUnary{Name: "is_even"},
+				Closure{Body: Expression{Value{Integer(4)}, Value{Integer(6)}, ExternBinary{Name: "sum_eq"}}},
+				BinaryLazyAnd,
+			},
+		},
+		{
+			name: "nil return wraps ErrExecution",
+			expr: Expression{
+				Value{Integer(1)},
+				ExternUnary{Name: "nil_term"},
+			},
+			wantErrIs: ErrExecution,
+		},
+		{
+			name: "unregistered extern wraps ErrExecution",
+			expr: Expression{
+				Value{Integer(1)},
+				ExternUnary{Name: "missing"},
+			},
+			wantErrIs: ErrExecution,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := tok.Authorizer(pub, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.AddPolicy(Policy{
+				Kind:    PolicyKindAllow,
+				Queries: []Rule{{Expressions: []Expression{tc.expr}}},
+			})
+			err = a.Authorize()
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("Authorize() err = %v, want errors.Is %v", err, tc.wantErrIs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Authorize() err = %v, want nil", err)
+			}
+		})
 	}
 }

@@ -103,21 +103,15 @@ func tokenIDToProtoIDV2(input datalog.Term) (*pb.Term, error) {
 		}
 	case datalog.TermTypeSet:
 		datalogSet := input.(datalog.Set)
-		if len(datalogSet) == 0 {
-			return nil, errors.New("biscuit: failed to convert token ID to proto ID: set cannot be empty")
-		}
-
-		expectedEltType := datalogSet[0].Type()
-		switch expectedEltType {
-		case datalog.TermTypeVariable:
-			return nil, errors.New("biscuit: failed to convert token ID to proto ID: set cannot contains variable")
-		case datalog.TermTypeSet:
-			return nil, errors.New("biscuit: failed to convert token ID to proto ID: set cannot contains other sets")
-		}
-
 		protoSet := make([]*pb.Term, 0, len(datalogSet))
-		for _, datalogElt := range datalogSet {
-			if datalogElt.Type() != expectedEltType {
+		for i, datalogElt := range datalogSet {
+			switch datalogElt.Type() {
+			case datalog.TermTypeVariable:
+				return nil, errors.New("biscuit: failed to convert token ID to proto ID: set cannot contains variable")
+			case datalog.TermTypeSet:
+				return nil, errors.New("biscuit: failed to convert token ID to proto ID: set cannot contains other sets")
+			}
+			if expectedEltType := datalogSet[0].Type(); i > 0 && datalogElt.Type() != expectedEltType {
 				return nil, fmt.Errorf(
 					"biscuit: failed to convert token ID to proto ID: set elements must have the same type (got %x, want %x)",
 					datalogElt.Type(),
@@ -139,6 +133,47 @@ func tokenIDToProtoIDV2(input datalog.Term) (*pb.Term, error) {
 				},
 			},
 		}
+	case datalog.TermTypeNull:
+		pbId = &pb.Term{
+			Content: &pb.Term_Null{Null: &pb.Empty{}},
+		}
+	case datalog.TermTypeArray:
+		arr := input.(datalog.Array)
+		pbElts := make([]*pb.Term, len(arr))
+		for i, elt := range arr {
+			if elt.Type() == datalog.TermTypeVariable {
+				return nil, errors.New("biscuit: failed to convert token ID to proto ID: array cannot contain variable")
+			}
+			pbElt, err := tokenIDToProtoIDV2(elt)
+			if err != nil {
+				return nil, err
+			}
+			pbElts[i] = pbElt
+		}
+		pbId = &pb.Term{Content: &pb.Term_Array{Array: &pb.Array{Array: pbElts}}}
+	case datalog.TermTypeMap:
+		m := datalog.NewMap(input.(datalog.Map)...)
+		pbEntries := make([]*pb.MapEntry, len(m))
+		for i, e := range m {
+			var pbKey *pb.MapKey
+			switch k := e.Key.(type) {
+			case datalog.Integer:
+				pbKey = &pb.MapKey{Content: &pb.MapKey_Integer{Integer: int64(k)}}
+			case datalog.String:
+				pbKey = &pb.MapKey{Content: &pb.MapKey_String_{String_: uint64(k)}}
+			default:
+				return nil, fmt.Errorf("biscuit: invalid map key type: %T", e.Key)
+			}
+			if e.Value.Type() == datalog.TermTypeVariable {
+				return nil, errors.New("biscuit: failed to convert token ID to proto ID: map cannot contain variable")
+			}
+			pbVal, err := tokenIDToProtoIDV2(e.Value)
+			if err != nil {
+				return nil, err
+			}
+			pbEntries[i] = &pb.MapEntry{Key: pbKey, Value: pbVal}
+		}
+		pbId = &pb.Term{Content: &pb.Term_Map{Map: &pb.Map{Entries: pbEntries}}}
 	default:
 		return nil, fmt.Errorf("biscuit: failed to convert token ID to proto ID: unsupported id type: %v", input.Type())
 	}
@@ -162,21 +197,15 @@ func protoIDToTokenIDV2(input *pb.Term) (*datalog.Term, error) {
 		id = datalog.Bool(input.GetBool())
 	case *pb.Term_Set:
 		elts := input.GetSet().GetSet()
-		if len(elts) == 0 {
-			return nil, errors.New("biscuit: failed to convert proto ID to token ID: set cannot be empty")
-		}
-
-		expectedEltType := reflect.TypeOf(elts[0].GetContent())
-		switch expectedEltType {
-		case reflect.TypeFor[*pb.Term_Variable]():
-			return nil, errors.New("biscuit: failed to convert proto ID to token ID: set cannot contains variable")
-		case reflect.TypeFor[*pb.Term_Set]():
-			return nil, errors.New("biscuit: failed to convert proto ID to token ID: set cannot contains other sets")
-		}
-
 		datalogSet := make(datalog.Set, 0, len(elts))
-		for _, protoElt := range elts {
-			if eltType := reflect.TypeOf(protoElt.GetContent()); eltType != expectedEltType {
+		for i, protoElt := range elts {
+			switch protoElt.GetContent().(type) {
+			case *pb.Term_Variable:
+				return nil, errors.New("biscuit: failed to convert proto ID to token ID: set cannot contains variable")
+			case *pb.Term_Set:
+				return nil, errors.New("biscuit: failed to convert proto ID to token ID: set cannot contains other sets")
+			}
+			if eltType, expectedEltType := reflect.TypeOf(protoElt.GetContent()), reflect.TypeOf(elts[0].GetContent()); i > 0 && eltType != expectedEltType {
 				return nil, fmt.Errorf(
 					"biscuit: failed to convert proto ID to token ID: set elements must have the same type (got %x, want %x)",
 					eltType,
@@ -190,7 +219,49 @@ func protoIDToTokenIDV2(input *pb.Term) (*datalog.Term, error) {
 			}
 			datalogSet = append(datalogSet, *datalogElt)
 		}
-		id = datalogSet
+		id = datalog.NewSet(datalogSet...)
+	case *pb.Term_Null:
+		id = datalog.Null{}
+	case *pb.Term_Array:
+		pbElts := input.GetArray().GetArray()
+		arr := make(datalog.Array, len(pbElts))
+		for i, pbElt := range pbElts {
+			if _, isVar := pbElt.GetContent().(*pb.Term_Variable); isVar {
+				return nil, errors.New("biscuit: failed to convert proto ID to token ID: array cannot contain variable")
+			}
+			elt, err := protoIDToTokenIDV2(pbElt)
+			if err != nil {
+				return nil, err
+			}
+			arr[i] = *elt
+		}
+		id = arr
+	case *pb.Term_Map:
+		pbEntries := input.GetMap().GetEntries()
+		entries := make([]datalog.MapEntry, len(pbEntries))
+		for i, pbEntry := range pbEntries {
+			if pbEntry == nil || pbEntry.Key == nil || pbEntry.Value == nil {
+				return nil, errors.New("biscuit: nil proto MapEntry")
+			}
+			var key datalog.Term
+			switch k := pbEntry.Key.GetContent().(type) {
+			case *pb.MapKey_Integer:
+				key = datalog.Integer(k.Integer)
+			case *pb.MapKey_String_:
+				key = datalog.String(k.String_)
+			default:
+				return nil, fmt.Errorf("biscuit: unsupported proto MapKey type: %T", pbEntry.Key.GetContent())
+			}
+			if _, isVar := pbEntry.Value.GetContent().(*pb.Term_Variable); isVar {
+				return nil, errors.New("biscuit: failed to convert proto ID to token ID: map cannot contain variable")
+			}
+			val, err := protoIDToTokenIDV2(pbEntry.Value)
+			if err != nil {
+				return nil, err
+			}
+			entries[i] = datalog.MapEntry{Key: key, Value: *val}
+		}
+		id = datalog.NewMap(entries...)
 	default:
 		return nil, fmt.Errorf("biscuit: failed to convert proto ID to token ID: unsupported id type: %T", input.GetContent())
 	}
@@ -222,10 +293,16 @@ func tokenRuleToProtoRuleV2(input datalog.Rule) (*pb.Rule, error) {
 		return nil, err
 	}
 
+	pbScopes, err := tokenScopesToProtoScopes(input.Scopes)
+	if err != nil {
+		return nil, err
+	}
+
 	return &pb.Rule{
 		Head:        pbHead,
 		Body:        pbBody,
 		Expressions: pbExpressions,
+		Scope:       pbScopes,
 	}, nil
 }
 
@@ -255,10 +332,15 @@ func protoRuleToTokenRuleV2(input *pb.Rule) (*datalog.Rule, error) {
 	if err != nil {
 		return nil, err
 	}
+	scopes, err := protoScopesToTokenScopes(input.Scope)
+	if err != nil {
+		return nil, err
+	}
 	return &datalog.Rule{
 		Head:        *head,
 		Body:        body,
 		Expressions: expressions,
+		Scopes:      scopes,
 	}, nil
 }
 
@@ -287,6 +369,20 @@ func tokenExpressionToProtoExpressionV2(input datalog.Expression) (*pb.Expressio
 				return nil, err
 			}
 			pbExpr.Ops[i] = &pb.Op{Content: &pb.Op_Binary{Binary: pbBinary}}
+		case datalog.OpTypeClosure:
+			c := op.(datalog.Closure)
+			pbOps, err := tokenExpressionToProtoExpressionV2(c.Ops)
+			if err != nil {
+				return nil, err
+			}
+			params := make([]uint32, len(c.Params))
+			for j, p := range c.Params {
+				params[j] = uint32(p)
+			}
+			pbExpr.Ops[i] = &pb.Op{Content: &pb.Op_Closure{Closure: &pb.OpClosure{
+				Params: params,
+				Ops:    pbOps.Ops,
+			}}}
 		default:
 			return nil, fmt.Errorf("biscuit: unsupported expression type: %v", op.Type())
 		}
@@ -319,6 +415,20 @@ func protoExpressionToTokenExpressionV2(input *pb.Expression) (datalog.Expressio
 				return nil, err
 			}
 			expr[i] = datalog.BinaryOp{BinaryOpFunc: op}
+		case *pb.Op_Closure:
+			c := op.GetClosure()
+			if c == nil {
+				return nil, errors.New("biscuit: nil proto OpClosure")
+			}
+			ops, err := protoExpressionToTokenExpressionV2(&pb.Expression{Ops: c.Ops})
+			if err != nil {
+				return nil, err
+			}
+			params := make([]datalog.Variable, len(c.Params))
+			for j, p := range c.Params {
+				params[j] = datalog.Variable(p)
+			}
+			expr[i] = datalog.Closure{Params: params, Ops: ops}
 		default:
 			return nil, fmt.Errorf("biscuit: unsupported proto expression type: %T", op.GetContent())
 		}
@@ -335,6 +445,12 @@ func tokenExprUnaryToProtoExprUnary(op datalog.UnaryOp) (*pb.OpUnary, error) {
 		pbUnaryKind = pb.OpUnary_Parens
 	case datalog.UnaryLength:
 		pbUnaryKind = pb.OpUnary_Length
+	case datalog.UnaryTypeOf:
+		pbUnaryKind = pb.OpUnary_TypeOf
+	case datalog.UnaryFfi:
+		pbUnaryKind = pb.OpUnary_Ffi
+		name := uint64(op.UnaryOpFunc.(datalog.Ffi).Name)
+		return &pb.OpUnary{Kind: &pbUnaryKind, FfiName: &name}, nil
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported UnaryOpFunc type: %v", op.UnaryOpFunc.Type())
 	}
@@ -345,6 +461,9 @@ func protoExprUnaryToTokenExprUnary(op *pb.OpUnary) (datalog.UnaryOpFunc, error)
 	if op == nil || op.Kind == nil {
 		return nil, errors.New("biscuit: proto OpUnary without a kind")
 	}
+	if *op.Kind != pb.OpUnary_Ffi && op.FfiName != nil {
+		return nil, errors.New("biscuit: non-Ffi OpUnary cannot carry ffi_name")
+	}
 	var unaryOp datalog.UnaryOpFunc
 	switch *op.Kind {
 	case pb.OpUnary_Negate:
@@ -353,6 +472,13 @@ func protoExprUnaryToTokenExprUnary(op *pb.OpUnary) (datalog.UnaryOpFunc, error)
 		unaryOp = datalog.Parens{}
 	case pb.OpUnary_Length:
 		unaryOp = datalog.Length{}
+	case pb.OpUnary_TypeOf:
+		unaryOp = datalog.TypeOf{}
+	case pb.OpUnary_Ffi:
+		if op.FfiName == nil {
+			return nil, errors.New("biscuit: OpUnary Ffi missing ffi_name")
+		}
+		unaryOp = datalog.Ffi{Name: datalog.String(*op.FfiName)}
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported proto OpUnary type: %v", op.Kind)
 	}
@@ -396,6 +522,34 @@ func tokenExprBinaryToProtoExprBinary(op datalog.BinaryOp) (*pb.OpBinary, error)
 		pbBinaryKind = pb.OpBinary_Intersection
 	case datalog.BinaryUnion:
 		pbBinaryKind = pb.OpBinary_Union
+	case datalog.BinaryNotEqual:
+		pbBinaryKind = pb.OpBinary_NotEqual
+	case datalog.BinaryBitwiseAnd:
+		pbBinaryKind = pb.OpBinary_BitwiseAnd
+	case datalog.BinaryBitwiseOr:
+		pbBinaryKind = pb.OpBinary_BitwiseOr
+	case datalog.BinaryBitwiseXor:
+		pbBinaryKind = pb.OpBinary_BitwiseXor
+	case datalog.BinaryHeterogeneousEqual:
+		pbBinaryKind = pb.OpBinary_HeterogeneousEqual
+	case datalog.BinaryHeterogeneousNotEqual:
+		pbBinaryKind = pb.OpBinary_HeterogeneousNotEqual
+	case datalog.BinaryLazyAnd:
+		pbBinaryKind = pb.OpBinary_LazyAnd
+	case datalog.BinaryLazyOr:
+		pbBinaryKind = pb.OpBinary_LazyOr
+	case datalog.BinaryAll:
+		pbBinaryKind = pb.OpBinary_All
+	case datalog.BinaryAny:
+		pbBinaryKind = pb.OpBinary_Any
+	case datalog.BinaryTryOr:
+		pbBinaryKind = pb.OpBinary_TryOr
+	case datalog.BinaryGet:
+		pbBinaryKind = pb.OpBinary_Get
+	case datalog.BinaryFfi:
+		pbBinaryKind = pb.OpBinary_Ffi
+		name := uint64(op.BinaryOpFunc.(datalog.FfiBinary).Name)
+		return &pb.OpBinary{Kind: &pbBinaryKind, FfiName: &name}, nil
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported BinaryOpFunc type: %v", op.BinaryOpFunc.Type())
 	}
@@ -405,6 +559,9 @@ func tokenExprBinaryToProtoExprBinary(op datalog.BinaryOp) (*pb.OpBinary, error)
 func protoExprBinaryToTokenExprBinary(op *pb.OpBinary) (datalog.BinaryOpFunc, error) {
 	if op == nil || op.Kind == nil {
 		return nil, errors.New("biscuit: proto OpBinary without a kind")
+	}
+	if *op.Kind != pb.OpBinary_Ffi && op.FfiName != nil {
+		return nil, errors.New("biscuit: non-Ffi OpBinary cannot carry ffi_name")
 	}
 	var binaryOp datalog.BinaryOpFunc
 	switch *op.Kind {
@@ -442,6 +599,35 @@ func protoExprBinaryToTokenExprBinary(op *pb.OpBinary) (datalog.BinaryOpFunc, er
 		binaryOp = datalog.Intersection{}
 	case pb.OpBinary_Union:
 		binaryOp = datalog.Union{}
+	case pb.OpBinary_NotEqual:
+		binaryOp = datalog.NotEqual{}
+	case pb.OpBinary_BitwiseAnd:
+		binaryOp = datalog.BitwiseAnd{}
+	case pb.OpBinary_BitwiseOr:
+		binaryOp = datalog.BitwiseOr{}
+	case pb.OpBinary_BitwiseXor:
+		binaryOp = datalog.BitwiseXor{}
+	case pb.OpBinary_HeterogeneousEqual:
+		binaryOp = datalog.HeterogeneousEqual{}
+	case pb.OpBinary_HeterogeneousNotEqual:
+		binaryOp = datalog.HeterogeneousNotEqual{}
+	case pb.OpBinary_LazyAnd:
+		binaryOp = datalog.LazyAnd{}
+	case pb.OpBinary_LazyOr:
+		binaryOp = datalog.LazyOr{}
+	case pb.OpBinary_All:
+		binaryOp = datalog.All{}
+	case pb.OpBinary_Any:
+		binaryOp = datalog.Any{}
+	case pb.OpBinary_TryOr:
+		binaryOp = datalog.TryOr{}
+	case pb.OpBinary_Get:
+		binaryOp = datalog.Get{}
+	case pb.OpBinary_Ffi:
+		if op.FfiName == nil {
+			return nil, errors.New("biscuit: OpBinary Ffi missing ffi_name")
+		}
+		binaryOp = datalog.FfiBinary{Name: datalog.String(*op.FfiName)}
 	default:
 		return nil, fmt.Errorf("biscuit: unsupported proto OpBinary type: %v", op.Kind)
 	}
@@ -458,9 +644,22 @@ func tokenCheckToProtoCheckV2(input datalog.Check) (*pb.Check, error) {
 		pbQueries[i] = q
 	}
 
-	return &pb.Check{
+	out := &pb.Check{
 		Queries: pbQueries,
-	}, nil
+	}
+	switch input.Kind {
+	case datalog.CheckKindOne:
+		// Omit default Kind to stay wire-compatible with v3 tokens.
+	case datalog.CheckKindAll:
+		kind := pb.Check_All
+		out.Kind = &kind
+	case datalog.CheckKindReject:
+		kind := pb.Check_Reject
+		out.Kind = &kind
+	default:
+		return nil, fmt.Errorf("biscuit: unsupported check kind: %d", input.Kind)
+	}
+	return out, nil
 }
 
 func protoCheckToTokenCheckV2(input *pb.Check) (*datalog.Check, error) {
@@ -476,7 +675,89 @@ func protoCheckToTokenCheckV2(input *pb.Check) (*datalog.Check, error) {
 		queries[i] = *q
 	}
 
+	var kind datalog.CheckKind
+	switch input.GetKind() {
+	case pb.Check_One:
+		kind = datalog.CheckKindOne
+	case pb.Check_All:
+		kind = datalog.CheckKindAll
+	case pb.Check_Reject:
+		kind = datalog.CheckKindReject
+	default:
+		return nil, fmt.Errorf("biscuit: unsupported proto Check kind: %v", input.GetKind())
+	}
+
 	return &datalog.Check{
+		Kind:    kind,
 		Queries: queries,
+	}, nil
+}
+
+func tokenScopesToProtoScopes(scopes []datalog.Scope) ([]*pb.Scope, error) {
+	if len(scopes) == 0 {
+		return nil, nil
+	}
+	out := make([]*pb.Scope, len(scopes))
+	for i, s := range scopes {
+		switch s.Type {
+		case datalog.ScopeAuthority:
+			out[i] = &pb.Scope{Content: &pb.Scope_ScopeType_{ScopeType: pb.Scope_Authority}}
+		case datalog.ScopePrevious:
+			out[i] = &pb.Scope{Content: &pb.Scope_ScopeType_{ScopeType: pb.Scope_Previous}}
+		case datalog.ScopePublicKey:
+			out[i] = &pb.Scope{Content: &pb.Scope_PublicKey{PublicKey: int64(s.PublicKeyTableIndex)}}
+		default:
+			return nil, fmt.Errorf("biscuit: unsupported scope type: %d", s.Type)
+		}
+	}
+	return out, nil
+}
+
+func protoScopesToTokenScopes(pbScopes []*pb.Scope) ([]datalog.Scope, error) {
+	if len(pbScopes) == 0 {
+		return nil, nil
+	}
+	out := make([]datalog.Scope, len(pbScopes))
+	for i, s := range pbScopes {
+		if s == nil {
+			return nil, errors.New("biscuit: nil proto Scope")
+		}
+		switch c := s.GetContent().(type) {
+		case *pb.Scope_ScopeType_:
+			switch c.ScopeType {
+			case pb.Scope_Authority:
+				out[i] = datalog.Scope{Type: datalog.ScopeAuthority}
+			case pb.Scope_Previous:
+				out[i] = datalog.Scope{Type: datalog.ScopePrevious}
+			default:
+				return nil, fmt.Errorf("biscuit: unsupported proto ScopeType: %v", c.ScopeType)
+			}
+		case *pb.Scope_PublicKey:
+			if c.PublicKey < 0 {
+				return nil, fmt.Errorf("biscuit: negative public key scope index: %d", c.PublicKey)
+			}
+			out[i] = datalog.Scope{Type: datalog.ScopePublicKey, PublicKeyTableIndex: uint64(c.PublicKey)}
+		default:
+			return nil, fmt.Errorf("biscuit: unsupported proto Scope content: %T", s.GetContent())
+		}
+	}
+	return out, nil
+}
+
+func tokenPublicKeyToProtoPublicKey(pk datalog.PublicKey) *pb.PublicKey {
+	alg := pk.Algorithm
+	return &pb.PublicKey{
+		Algorithm: &alg,
+		Key:       append([]byte(nil), pk.Key...),
+	}
+}
+
+func protoPublicKeyToTokenPublicKey(pbPK *pb.PublicKey) (datalog.PublicKey, error) {
+	if pbPK == nil || pbPK.Algorithm == nil {
+		return datalog.PublicKey{}, errors.New("biscuit: nil proto PublicKey")
+	}
+	return datalog.PublicKey{
+		Algorithm: pbPK.GetAlgorithm(),
+		Key:       append([]byte(nil), pbPK.GetKey()...),
 	}, nil
 }

@@ -65,6 +65,7 @@ type BiscuitError struct {
 			InvalidSignature string `json:"InvalidSignature"`
 		} `json:"Signature"`
 	} `json:"Format"`
+	Execution any `json:"Execution"`
 }
 
 type World struct {
@@ -120,12 +121,6 @@ type Validation struct {
 }
 
 func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
-	// all these use features from v3.1+, which are not supported yet
-	if c.Filename == "test013_block_rules.bc" ||
-		c.Filename == "test017_expressions.bc" ||
-		c.Filename == "test036_secp256r1.bc" {
-		t.SkipNow()
-	}
 	for _, b := range c.Token {
 		if b.Version > biscuit.MaxSchemaVersion {
 			t.SkipNow()
@@ -138,8 +133,16 @@ func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
 
 	if err == nil {
 		fmt.Printf("  Parsed file %s\n", c.Filename)
-		// this sample uses a tampered biscuit file on purpose
-		if c.Filename != "test006_reordered_blocks.bc" {
+		// Skip block-rebuild comparison for tampered tokens and third-party
+		// blocks (which require the external signer's private key to rebuild).
+		hasExternal := false
+		for _, blk := range c.Token {
+			if blk.ExternalKey != nil {
+				hasExternal = true
+				break
+			}
+		}
+		if c.Filename != "test006_reordered_blocks.bc" && !hasExternal {
 			CompareBlocks(*token, c.Token, t)
 		}
 
@@ -187,7 +190,26 @@ func CompareResult(root_key ed25519.PublicKey, filename string, token biscuit.Bi
 	p := parser.New()
 	authorizer_code, err := p.Authorizer(v.AuthorizerCode, nil)
 	require.NoError(t, err)
-	authorizer, err := token.Authorizer(root_key)
+	var opts []biscuit.AuthorizerOption
+	if filename == "test035_ffi.bc" {
+		opts = append(opts, biscuit.WithExternFuncs(map[string]biscuit.ExternFunc{
+			"test": func(left, right biscuit.Term) (biscuit.Term, error) {
+				if right == nil {
+					if b, ok := left.(biscuit.Bool); ok {
+						return b, nil
+					}
+					return biscuit.Bool(false), nil
+				}
+				ls, lok := left.(biscuit.String)
+				rs, rok := right.(biscuit.String)
+				if lok && rok && ls == rs {
+					return biscuit.String("equal strings"), nil
+				}
+				return biscuit.String("different"), nil
+			},
+		}))
+	}
+	authorizer, err := token.Authorizer(root_key, opts...)
 
 	if err != nil {
 		CompareError(err, v.Result.Err, t)
@@ -207,6 +229,8 @@ func CompareError(authorization_error error, sample_error *BiscuitError, t *test
 	error_string := authorization_error.Error()
 	if sample_error.Format != nil {
 		require.Equal(t, error_string, "biscuit: invalid signature")
+	} else if sample_error.Execution != nil {
+		require.ErrorIs(t, authorization_error, biscuit.ErrExecution)
 	} else if sample_error.FailedLogic != nil {
 		if sample_error.FailedLogic.Unauthorized != nil {
 			// todo check the block and check ids (if there is a single failed check, because the lib only reports one)

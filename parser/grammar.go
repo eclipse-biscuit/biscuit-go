@@ -4,9 +4,11 @@
 package parser
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,16 +46,92 @@ func (v *Variable) Capture(values []string) error {
 
 type Parameter string
 
-func (p *Parameter) Capture(values []string) error {
-	if len(values) != 1 {
-		return errors.New("parser: invalid parameter values")
+// Parse matches `{name}` with no inner whitespace, where name is an identifier
+// (not a literal singleton set like {true}, {false}, or {hex:...}).
+func (p *Parameter) Parse(lex *lexer.PeekingLexer) error {
+	cp := lex.MakeCheckpoint()
+	open := lex.Next()
+	if open.Value != "{" {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
 	}
-	if !strings.HasPrefix(values[0], "{") ||
-		!strings.HasSuffix(values[0], "}") {
-		return errors.New("parser: invalid parameter capture")
+	name := lex.Next()
+	closeTok := lex.Next()
+	if closeTok.Value != "}" ||
+		(name.Type != tokIdent && name.Type != tokUpperIdent) ||
+		name.Value == "null" ||
+		name.Pos.Offset != open.Pos.Offset+1 ||
+		closeTok.Pos.Offset != name.Pos.Offset+len(name.Value) {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
 	}
-	*p = Parameter(strings.Trim(values[0], "{}"))
+	*p = Parameter(name.Value)
 	return nil
+}
+
+// StringLiteral unescapes a quoted Datalog string token (\", \\, \n).
+type StringLiteral string
+
+func (s *StringLiteral) Capture(values []string) error {
+	if len(values) != 1 || len(values[0]) < 2 {
+		return errors.New("parser: invalid string values")
+	}
+	*s = StringLiteral(stringUnescaper.Replace(values[0][1 : len(values[0])-1]))
+	return nil
+}
+
+var stringUnescaper = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, "\n")
+
+// IntLiteral parses signed 64-bit integer literals including math.MinInt64,
+// requiring `-` to be immediately adjacent to the digits (no whitespace).
+type IntLiteral int64
+
+func (n *IntLiteral) Parse(lex *lexer.PeekingLexer) error {
+	cp := lex.MakeCheckpoint()
+	tok := lex.Next()
+	raw := tok.Value
+	if tok.Value == "-" {
+		num := lex.Next()
+		if num.Type != tokInt || num.Pos.Offset != tok.Pos.Offset+1 {
+			lex.LoadCheckpoint(cp)
+			return participle.NextMatch
+		}
+		raw = "-" + num.Value
+	} else if tok.Type != tokInt {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return err
+	}
+	*n = IntLiteral(v)
+	return nil
+}
+
+// RuleArrow parses `<-` as two adjacent `<` and `-` tokens (no whitespace),
+// so `<` followed by a negative integer literal (`$a<-2`) is not shadowed by
+// a single lexer rule.
+type RuleArrow struct{}
+
+func (*RuleArrow) Parse(lex *lexer.PeekingLexer) error {
+	cp := lex.MakeCheckpoint()
+	lt := lex.Next()
+	if lt.Value != "<" {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
+	}
+	minus := lex.Next()
+	if minus.Value != "-" || minus.Pos.Offset != lt.Pos.Offset+1 {
+		lex.LoadCheckpoint(cp)
+		return participle.NextMatch
+	}
+	return nil
+}
+
+type RuleTail struct {
+	Arrow RuleArrow      `@@`
+	Body  []*RuleElement `@@ ("," @@)*`
 }
 
 type Bool bool
@@ -72,47 +150,85 @@ func (b *Bool) Capture(values []string) error {
 
 type Block struct {
 	Comments []*Comment      `@Comment*`
-	Body     []*BlockElement `(@@ ";")*`
+	Body     []*BlockElement `(@@ ";" Comment*)*`
 }
 
 type BlockElement struct {
-	Check     *Check         `@@`
-	Predicate *Predicate     `|@@`
-	RuleBody  []*RuleElement `("<-" @@ ("," @@)*)?`
+	Scopes     *ScopeClause `@@`
+	Check      *Check       `| @@`
+	Predicate  *Predicate   `| @@`
+	RuleTail   *RuleTail    `@@?`
+	RuleScopes *ScopeClause `@@?`
 }
 
 type ParametersMap map[string]biscuit.Term
 
+func (e *BlockElement) appendTo(out *biscuit.ParsedBlock, parameters ParametersMap) error {
+	switch {
+	case e.Scopes != nil:
+		s, err := e.Scopes.ToBiscuit()
+		if err != nil {
+			return err
+		}
+		out.Scopes = append(out.Scopes, s...)
+	case e.Check != nil:
+		c, err := e.Check.ToBiscuit(parameters)
+		if err != nil {
+			return err
+		}
+		out.Checks = append(out.Checks, *c)
+	case e.Predicate != nil && e.RuleTail != nil:
+		rule := Rule{
+			Head:   e.Predicate,
+			Body:   e.RuleTail.Body,
+			Scopes: e.RuleScopes,
+		}
+		r, err := rule.ToBiscuit(parameters)
+		if err != nil {
+			return err
+		}
+		out.Rules = append(out.Rules, *r)
+	default:
+		if e.RuleScopes != nil {
+			return errors.New("parser: a fact cannot have a trusting clause")
+		}
+		f, err := e.Predicate.toFact(parameters)
+		if err != nil {
+			return err
+		}
+		out.Facts = append(out.Facts, f)
+	}
+	return nil
+}
+
 func (b *Block) ToBiscuit(parameters ParametersMap) (*biscuit.ParsedBlock, error) {
-	facts := []biscuit.Fact{}
-	rules := []biscuit.Rule{}
-	checks := []biscuit.Check{}
+	out := &biscuit.ParsedBlock{
+		Facts:  []biscuit.Fact{},
+		Rules:  []biscuit.Rule{},
+		Checks: []biscuit.Check{},
+	}
 	for _, e := range b.Body {
-		if e.Check != nil {
-			c, err := e.Check.ToBiscuit(parameters)
-			if err != nil {
-				return nil, err
-			}
-			checks = append(checks, *c)
-		} else if e.Predicate != nil && e.RuleBody != nil {
-			rule := Rule{
-				Head: e.Predicate,
-				Body: e.RuleBody,
-			}
-			r, err := rule.ToBiscuit(parameters)
-			if err != nil {
-				return nil, err
-			}
-			rules = append(rules, *r)
-		} else {
-			f, err := e.Predicate.toFact(parameters)
-			if err != nil {
-				return nil, err
-			}
-			facts = append(facts, f)
+		if err := e.appendTo(out, parameters); err != nil {
+			return nil, err
 		}
 	}
-	return &biscuit.ParsedBlock{Facts: facts, Rules: rules, Checks: checks}, nil
+	return out, nil
+}
+
+func containsVariable(t biscuit.Term) bool {
+	switch v := t.(type) {
+	case biscuit.Variable:
+		return true
+	case biscuit.Set:
+		return slices.ContainsFunc(v, containsVariable)
+	case biscuit.Array:
+		return slices.ContainsFunc(v, containsVariable)
+	case biscuit.Map:
+		return slices.ContainsFunc(v, func(e biscuit.MapEntry) bool {
+			return containsVariable(e.Key) || containsVariable(e.Value)
+		})
+	}
+	return false
 }
 
 // toFact converts a predicate that stands alone. A fact cannot have a variable.
@@ -122,7 +238,7 @@ func (p *Predicate) toFact(parameters ParametersMap) (biscuit.Fact, error) {
 		return biscuit.Fact{}, err
 	}
 	for _, id := range pred.IDs {
-		if id.Type() == biscuit.TermTypeVariable {
+		if containsVariable(id) {
 			return biscuit.Fact{}, ErrVariableInFact
 		}
 	}
@@ -131,7 +247,7 @@ func (p *Predicate) toFact(parameters ParametersMap) (biscuit.Fact, error) {
 
 type Authorizer struct {
 	Comments []*Comment           `@Comment*`
-	Body     []*AuthorizerElement `(@@ ";")*`
+	Body     []*AuthorizerElement `(@@ ";" Comment*)*`
 }
 
 type AuthorizerElement struct {
@@ -140,56 +256,71 @@ type AuthorizerElement struct {
 }
 
 func (b *Authorizer) ToBiscuit(parameters ParametersMap) (*biscuit.ParsedAuthorizer, error) {
-	facts := []biscuit.Fact{}
-	rules := []biscuit.Rule{}
-	checks := []biscuit.Check{}
-	policies := []biscuit.Policy{}
-
+	out := &biscuit.ParsedAuthorizer{
+		Policies: []biscuit.Policy{},
+		Block: biscuit.ParsedBlock{
+			Facts:  []biscuit.Fact{},
+			Rules:  []biscuit.Rule{},
+			Checks: []biscuit.Check{},
+		},
+	}
 	for _, e := range b.Body {
-		if e.BlockElement != nil {
-			be := e.BlockElement
-			if be.Check != nil {
-				c, err := be.Check.ToBiscuit(parameters)
-				if err != nil {
-					return nil, err
-				}
-				checks = append(checks, *c)
-			} else if be.Predicate != nil && be.RuleBody != nil {
-				rule := Rule{
-					Head: be.Predicate,
-					Body: be.RuleBody,
-				}
-				r, err := rule.ToBiscuit(parameters)
-				if err != nil {
-					return nil, err
-				}
-				rules = append(rules, *r)
-			} else {
-				f, err := be.Predicate.toFact(parameters)
-				if err != nil {
-					return nil, err
-				}
-				facts = append(facts, f)
+		switch {
+		case e.BlockElement != nil:
+			if err := e.BlockElement.appendTo(&out.Block, parameters); err != nil {
+				return nil, err
 			}
-		} else if e.Policy != nil {
+		case e.Policy != nil:
 			p, err := e.Policy.ToBiscuit(parameters)
 			if err != nil {
 				return nil, err
 			}
-			policies = append(policies, *p)
-
+			out.Policies = append(out.Policies, *p)
 		}
 	}
-	return &biscuit.ParsedAuthorizer{
-		Policies: policies,
-		Block:    biscuit.ParsedBlock{Facts: facts, Rules: rules, Checks: checks},
-	}, nil
+	return out, nil
+}
+
+type ScopeClause struct {
+	Entries []*ScopeEntry `"trusting" @@ ("," @@)*`
+}
+
+type ScopeEntry struct {
+	Authority bool    `@"authority"`
+	Previous  bool    `| @"previous"`
+	PublicKey *string `| @PublicKey`
+}
+
+func (sc *ScopeClause) ToBiscuit() ([]biscuit.Scope, error) {
+	if sc == nil {
+		return nil, nil
+	}
+	scopes := make([]biscuit.Scope, len(sc.Entries))
+	for i, e := range sc.Entries {
+		switch {
+		case e.Authority:
+			scopes[i] = biscuit.TrustingAuthority()
+		case e.Previous:
+			scopes[i] = biscuit.TrustingPrevious()
+		case e.PublicKey != nil:
+			pk, err := biscuit.ParsePublicKey(*e.PublicKey)
+			if err != nil {
+				return nil, err
+			}
+			scopes[i] = biscuit.TrustingPublicKey(pk)
+		default:
+			return nil, errors.New("parser: empty scope entry")
+		}
+	}
+	return scopes, nil
 }
 
 type Rule struct {
 	Comments []*Comment     `@Comment*`
 	Head     *Predicate     `@@`
-	Body     []*RuleElement `"<-" @@ ("," @@)*`
+	Arrow    RuleArrow      `@@`
+	Body     []*RuleElement `@@ ("," @@)*`
+	Scopes   *ScopeClause   `@@?`
 }
 
 type RuleElement struct {
@@ -202,12 +333,33 @@ type Predicate struct {
 	IDs  []*Term `"(" (@@ ("," @@)*)? ")"`
 }
 
+type CheckKind biscuit.CheckKind
+
+func (k *CheckKind) Capture(values []string) error {
+	if len(values) != 1 {
+		return errors.New("parser: invalid check kind")
+	}
+	switch values[0] {
+	case "check if":
+		*k = CheckKind(biscuit.CheckKindOne)
+	case "check all":
+		*k = CheckKind(biscuit.CheckKindAll)
+	case "reject if":
+		*k = CheckKind(biscuit.CheckKindReject)
+	default:
+		return fmt.Errorf("parser: unknown check kind %q", values[0])
+	}
+	return nil
+}
+
 type Check struct {
-	Queries []*CheckQuery `"check if" @@ ( "or" @@ )*`
+	Kind    CheckKind     `@("check if" | "check all" | "reject if")`
+	Queries []*CheckQuery `@@ ( "or" @@ )*`
 }
 
 type CheckQuery struct {
-	Body []*RuleElement `@@ ("," @@)*`
+	Body   []*RuleElement `@@ ("," @@)*`
+	Scopes *ScopeClause   `@@?`
 }
 
 type Policy struct {
@@ -224,14 +376,30 @@ type Deny struct {
 }
 
 type Term struct {
-	Parameter *Parameter `@Parameter`
-	Variable  *Variable  `| @Variable`
-	Bytes     *HexString `| @@`
-	String    *string    `| @String`
-	Date      *string    `| @DateTime`
-	Integer   *int64     `| @Int`
-	Bool      *Bool      `| @Bool`
-	Set       []*Term    `| "[" @@ ("," @@)* "]"`
+	Parameter  *Parameter     `@@`
+	Variable   *Variable      `| @Variable`
+	Bytes      *HexString     `| @@`
+	String     *StringLiteral `| @String`
+	Date       *string        `| @DateTime`
+	Integer    *IntLiteral    `| @@`
+	Bool       *Bool          `| @Bool`
+	Null       bool           `| @"null"`
+	Set        *SetLiteral    `| @@`
+	EmptyArray bool           `| @("[" "]")`
+	Array      []*Term        `| "[" @@ ("," @@)* "]"`
+}
+
+// SetLiteral parses `{,}` (empty set), `{}` (empty map), `{a, b}` (set),
+// or `{k: v, ...}` (map).
+type SetLiteral struct {
+	Empty    bool          `"{" ( @("," "}")`
+	EmptyMap bool          `| @"}"`
+	Entries  []*BraceEntry `| @@ ("," @@)* "}" )`
+}
+
+type BraceEntry struct {
+	Key   *Term `@@`
+	Value *Term `(":" @@)?`
 }
 
 type Value struct {
@@ -263,12 +431,26 @@ const (
 	OpUnion
 	OpLength
 	OpNegate
+	OpNotEqual
+	OpBitwiseAnd
+	OpBitwiseOr
+	OpBitwiseXor
+	OpTypeOf
+	OpHeterogeneousEqual
+	OpHeterogeneousNotEqual
+	OpAll
+	OpAny
+	OpTryOr
+	OpGet
 )
 
 var operatorMap = map[string]Operator{
-	"+": OpAdd,
-	"-": OpSub, "*": OpMul, "/": OpDiv, "&&": OpAnd, "||": OpOr, "<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
-	"==": OpEqual, "!": OpNegate, "contains": OpContains, "starts_with": OpPrefix, "ends_with": OpSuffix, "matches": OpMatches, "intersection": OpIntersection, "union": OpUnion, "length": OpLength}
+	"+": OpAdd, "-": OpSub, "*": OpMul, "/": OpDiv,
+	"&&": OpAnd, "||": OpOr,
+	"<=": OpLessOrEqual, ">=": OpGreaterOrEqual, "<": OpLessThan, ">": OpGreaterThan,
+	"==": OpHeterogeneousEqual, "===": OpEqual, "!=": OpHeterogeneousNotEqual, "!==": OpNotEqual,
+	"&": OpBitwiseAnd, "|": OpBitwiseOr, "^": OpBitwiseXor,
+}
 
 func (o *Operator) Capture(s []string) error {
 	*o = operatorMap[s[0]]
@@ -296,13 +478,44 @@ type OpExpr2 struct {
 }
 
 type Expr2 struct {
-	Left  *Expr3   `@@`
+	Left  *ExprXor `@@`
 	Right *OpExpr3 `@@?`
 }
 
 type OpExpr3 struct {
-	Operator Operator `@("<=" | ">=" | "<" | ">" | "==")`
-	Expr3    *Expr3   `@@`
+	Operator Operator `@("<=" | ">=" | "<" | ">" | "===" | "==" | "!==" | "!=")`
+	Expr3    *ExprXor `@@`
+}
+
+// Bitwise precedence per spec: ^ binds loosest, then |, then &.
+type ExprXor struct {
+	Left  *ExprBitOr   `@@`
+	Right []*OpExprXor `@@*`
+}
+
+type OpExprXor struct {
+	Operator Operator   `@("^")`
+	Expr     *ExprBitOr `@@`
+}
+
+type ExprBitOr struct {
+	Left  *ExprBitAnd    `@@`
+	Right []*OpExprBitOr `@@*`
+}
+
+type OpExprBitOr struct {
+	Operator Operator    `@("|")`
+	Expr     *ExprBitAnd `@@`
+}
+
+type ExprBitAnd struct {
+	Left  *Expr3          `@@`
+	Right []*OpExprBitAnd `@@*`
+}
+
+type OpExprBitAnd struct {
+	Operator Operator `@("&")`
+	Expr     *Expr3   `@@`
 }
 
 type Expr3 struct {
@@ -326,8 +539,8 @@ type OpExpr5 struct {
 }
 
 type Expr5 struct {
-	Operator *Operator `@("!")?`
-	Expr6    *Expr6    `@@`
+	Negated *Expr3 `"!" @@`
+	Expr6   *Expr6 `| @@`
 }
 
 type Expr6 struct {
@@ -336,8 +549,18 @@ type Expr6 struct {
 }
 
 type OpExpr7 struct {
-	Operator   Operator    `Dot @("matches" | "starts_with" | "ends_with" | "contains" | "union" | "intersection" | "length")`
-	Expression *Expression `"(" @@? ")"`
+	Method string     `Dot @Ident`
+	Arg    *MethodArg `"(" @@? ")"`
+}
+
+type MethodArg struct {
+	Closure    *ClosureArg `@@`
+	Expression *Expression `| @@`
+}
+
+type ClosureArg struct {
+	Param Variable    `@Variable "->"`
+	Body  *Expression `@@`
 }
 
 type ExprTerm struct {
@@ -393,6 +616,51 @@ func (e *Expr2) toExpr(expr *biscuit.Expression, parameters ParametersMap) error
 	return nil
 }
 
+func (e *ExprXor) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	for _, op := range e.Right {
+		if err := op.Expr.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		if err := op.Operator.toExpr(expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ExprBitOr) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	for _, op := range e.Right {
+		if err := op.Expr.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		if err := op.Operator.toExpr(expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ExprBitAnd) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	if err := e.Left.toExpr(expr, parameters); err != nil {
+		return err
+	}
+	for _, op := range e.Right {
+		if err := op.Expr.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		if err := op.Operator.toExpr(expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *Expr3) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 	_ = e.toExpr(expr, parameters)
 }
@@ -432,13 +700,14 @@ func (e *Expr5) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *Expr5) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if err := e.Expr6.toExpr(expr, parameters); err != nil {
-		return err
-	}
-	if e.Operator != nil {
+	if e.Negated != nil {
+		if err := e.Negated.toExpr(expr, parameters); err != nil {
+			return err
+		}
 		*expr = append(*expr, biscuit.UnaryNegate)
+		return nil
 	}
-	return nil
+	return e.Expr6.toExpr(expr, parameters)
 }
 
 func (e *Expr6) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
@@ -446,10 +715,15 @@ func (e *Expr6) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *Expr6) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
+	start := len(*expr)
 	if err := e.Left.toExpr(expr, parameters); err != nil {
 		return err
 	}
 	for _, op := range e.Right {
+		if op.Method == "try_or" {
+			receiver := slices.Clone((*expr)[start:])
+			*expr = append((*expr)[:start], biscuit.Closure{Body: receiver})
+		}
 		if err := op.toExpr(expr, parameters); err != nil {
 			return err
 		}
@@ -483,10 +757,12 @@ func (e *OpExpr1) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr1) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if err := e.Expr1.toExpr(expr, parameters); err != nil {
+	var body biscuit.Expression
+	if err := e.Expr1.toExpr(&body, parameters); err != nil {
 		return err
 	}
-	return e.Operator.toExpr(expr)
+	*expr = append(*expr, biscuit.Closure{Body: body}, biscuit.BinaryLazyOr)
+	return nil
 }
 
 func (e *OpExpr2) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
@@ -494,10 +770,12 @@ func (e *OpExpr2) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr2) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if err := e.Expr2.toExpr(expr, parameters); err != nil {
+	var body biscuit.Expression
+	if err := e.Expr2.toExpr(&body, parameters); err != nil {
 		return err
 	}
-	return e.Operator.toExpr(expr)
+	*expr = append(*expr, biscuit.Closure{Body: body}, biscuit.BinaryLazyAnd)
+	return nil
 }
 
 func (e *OpExpr3) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
@@ -538,19 +816,69 @@ func (e *OpExpr7) ToExpr(expr *biscuit.Expression, parameters ParametersMap) {
 }
 
 func (e *OpExpr7) toExpr(expr *biscuit.Expression, parameters ParametersMap) error {
-	if e.Operator == OpLength {
-		if e.Expression != nil {
-			return errors.New("parser: .length() takes no arguments")
+	if name, ok := strings.CutPrefix(e.Method, "extern::"); ok {
+		if name == "" {
+			return errors.New("parser: extern:: method requires a function name")
 		}
-	} else {
-		if e.Expression == nil {
+		if e.Arg == nil {
+			*expr = append(*expr, biscuit.ExternUnary{Name: name})
+			return nil
+		}
+		if e.Arg.Expression == nil {
+			return errors.New("parser: extern:: method does not accept a closure argument")
+		}
+		if err := e.Arg.Expression.toExpr(expr, parameters); err != nil {
+			return err
+		}
+		*expr = append(*expr, biscuit.ExternBinary{Name: name})
+		return nil
+	}
+
+	op, ok := methodOperators[e.Method]
+	if !ok {
+		return fmt.Errorf("parser: unknown method %q", e.Method)
+	}
+	switch op {
+	case OpLength, OpTypeOf:
+		if e.Arg != nil {
+			return errors.New("parser: unary method takes no arguments")
+		}
+	case OpAll, OpAny:
+		if e.Arg == nil || e.Arg.Closure == nil {
+			return errors.New("parser: .all() and .any() require a closure argument ($p -> expr)")
+		}
+		var body biscuit.Expression
+		if err := e.Arg.Closure.Body.toExpr(&body, parameters); err != nil {
+			return err
+		}
+		*expr = append(*expr, biscuit.Closure{
+			Params: []biscuit.Variable{biscuit.Variable(e.Arg.Closure.Param)},
+			Body:   body,
+		})
+	default:
+		if e.Arg == nil || e.Arg.Expression == nil {
 			return errors.New("parser: method requires one expression argument")
 		}
-		if err := e.Expression.toExpr(expr, parameters); err != nil {
+		if err := e.Arg.Expression.toExpr(expr, parameters); err != nil {
 			return err
 		}
 	}
-	return e.Operator.toExpr(expr)
+	return op.toExpr(expr)
+}
+
+var methodOperators = map[string]Operator{
+	"matches":      OpMatches,
+	"starts_with":  OpPrefix,
+	"ends_with":    OpSuffix,
+	"contains":     OpContains,
+	"union":        OpUnion,
+	"intersection": OpIntersection,
+	"length":       OpLength,
+	"type":         OpTypeOf,
+	"all":          OpAll,
+	"any":          OpAny,
+	"try_or":       OpTryOr,
+	"get":          OpGet,
 }
 
 func (op *Operator) ToExpr(expr *biscuit.Expression) {
@@ -596,6 +924,28 @@ func (op *Operator) toExpr(expr *biscuit.Expression) error {
 		biscuit_op = biscuit.BinaryIntersection
 	case OpUnion:
 		biscuit_op = biscuit.BinaryUnion
+	case OpNotEqual:
+		biscuit_op = biscuit.BinaryNotEqual
+	case OpBitwiseAnd:
+		biscuit_op = biscuit.BinaryBitwiseAnd
+	case OpBitwiseOr:
+		biscuit_op = biscuit.BinaryBitwiseOr
+	case OpBitwiseXor:
+		biscuit_op = biscuit.BinaryBitwiseXor
+	case OpTypeOf:
+		biscuit_op = biscuit.UnaryTypeOf
+	case OpHeterogeneousEqual:
+		biscuit_op = biscuit.BinaryHeterogeneousEqual
+	case OpHeterogeneousNotEqual:
+		biscuit_op = biscuit.BinaryHeterogeneousNotEqual
+	case OpAll:
+		biscuit_op = biscuit.BinaryAll
+	case OpAny:
+		biscuit_op = biscuit.BinaryAny
+	case OpTryOr:
+		biscuit_op = biscuit.BinaryTryOr
+	case OpGet:
+		biscuit_op = biscuit.BinaryGet
 	default:
 		return fmt.Errorf("parser: unsupported operator %d", *op)
 	}
@@ -651,15 +1001,18 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 	var biscuitTerm biscuit.Term
 	switch {
 	case a.Integer != nil:
-		biscuitTerm = biscuit.Integer(*a.Integer)
+		biscuitTerm = biscuit.Integer(int64(*a.Integer))
 	case a.String != nil:
-		biscuitTerm = biscuit.String(*a.String)
+		biscuitTerm = biscuit.String(string(*a.String))
 	case a.Variable != nil:
 		biscuitTerm = biscuit.Variable(*a.Variable)
 	case a.Date != nil:
 		date, err := time.Parse(time.RFC3339, *a.Date)
 		if err != nil {
 			return nil, fmt.Errorf("parser: failed to decode date: %v", err)
+		}
+		if date.Unix() < 0 {
+			return nil, fmt.Errorf("parser: date before unix epoch: %s", *a.Date)
 		}
 
 		biscuitTerm = biscuit.Date(date)
@@ -671,25 +1024,87 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 		biscuitTerm = biscuit.Bytes(b)
 	case a.Bool != nil:
 		biscuitTerm = biscuit.Bool(*a.Bool)
+	case a.Null:
+		biscuitTerm = biscuit.Null{}
 	case a.Set != nil:
-		biscuitSet := make(biscuit.Set, 0, len(a.Set))
-		for _, term := range a.Set {
-			setTerm, err := term.ToBiscuit(parameters)
+		switch {
+		case a.Set.Empty:
+			biscuitTerm = biscuit.Set{}
+		case a.Set.EmptyMap:
+			biscuitTerm = biscuit.Map{}
+		case len(a.Set.Entries) == 0:
+			return nil, errors.New("parser: empty braces")
+		case a.Set.Entries[0].Value != nil:
+			m := make(biscuit.Map, 0, len(a.Set.Entries))
+			for _, e := range a.Set.Entries {
+				if e.Value == nil {
+					return nil, errors.New("parser: map entry missing value")
+				}
+				k, err := e.Key.ToBiscuit(parameters)
+				if err != nil {
+					return nil, err
+				}
+				if k.Type() != biscuit.TermTypeInteger && k.Type() != biscuit.TermTypeString {
+					return nil, fmt.Errorf("parser: map key must be integer or string, got %d", k.Type())
+				}
+				v, err := e.Value.ToBiscuit(parameters)
+				if err != nil {
+					return nil, err
+				}
+				if containsVariable(v) {
+					return nil, errors.New("parser: a map cannot contain a variable")
+				}
+				if idx := slices.IndexFunc(m, func(existing biscuit.MapEntry) bool {
+					return termsEqual(existing.Key, k)
+				}); idx >= 0 {
+					m[idx].Value = v
+				} else {
+					m = append(m, biscuit.MapEntry{Key: k, Value: v})
+				}
+			}
+			biscuitTerm = m
+		default:
+			biscuitSet := make(biscuit.Set, 0, len(a.Set.Entries))
+			for _, e := range a.Set.Entries {
+				if e.Value != nil {
+					return nil, errors.New("parser: unexpected map entry inside set")
+				}
+				setTerm, err := e.Key.ToBiscuit(parameters)
+				if err != nil {
+					return nil, err
+				}
+				if containsVariable(setTerm) {
+					return nil, ErrVariableInSet
+				}
+				if setTerm.Type() == biscuit.TermTypeSet {
+					return nil, errors.New("parser: a set cannot contain another set")
+				}
+				if len(biscuitSet) > 0 && setTerm.Type() != biscuitSet[0].Type() {
+					return nil, fmt.Errorf("parser: set elements must have the same type (got %d, want %d)", setTerm.Type(), biscuitSet[0].Type())
+				}
+				if !slices.ContainsFunc(biscuitSet, func(existing biscuit.Term) bool {
+					return termsEqual(existing, setTerm)
+				}) {
+					biscuitSet = append(biscuitSet, setTerm)
+				}
+			}
+			biscuitTerm = biscuitSet
+		}
+	case a.EmptyArray:
+		biscuitTerm = biscuit.Array{}
+	case a.Array != nil:
+		arr := make(biscuit.Array, 0, len(a.Array))
+		for _, elem := range a.Array {
+			t, err := elem.ToBiscuit(parameters)
 			if err != nil {
 				return nil, err
 			}
-			switch setTerm.Type() {
-			case biscuit.TermTypeVariable:
-				return nil, ErrVariableInSet
-			case biscuit.TermTypeSet:
-				return nil, errors.New("parser: a set cannot contain another set")
+			if containsVariable(t) {
+				return nil, errors.New("parser: an array cannot contain a variable")
 			}
-			if len(biscuitSet) > 0 && setTerm.Type() != biscuitSet[0].Type() {
-				return nil, fmt.Errorf("parser: set elements must have the same type (got %d, want %d)", setTerm.Type(), biscuitSet[0].Type())
-			}
-			biscuitSet = append(biscuitSet, setTerm)
+			arr = append(arr, t)
 		}
-		biscuitTerm = biscuitSet
+		biscuitTerm = arr
 	case a.Parameter != nil:
 		paramName := string(*(a.Parameter))
 		paramValue := parameters[paramName]
@@ -703,6 +1118,82 @@ func (a *Term) ToBiscuit(parameters ParametersMap) (biscuit.Term, error) {
 	}
 
 	return biscuitTerm, nil
+}
+
+func termsEqual(a, b biscuit.Term) bool {
+	if a == nil || b == nil || a.Type() != b.Type() {
+		return false
+	}
+	switch x := a.(type) {
+	case biscuit.Integer:
+		return x == b.(biscuit.Integer)
+	case biscuit.String:
+		return x == b.(biscuit.String)
+	case biscuit.Variable:
+		return x == b.(biscuit.Variable)
+	case biscuit.Bool:
+		return x == b.(biscuit.Bool)
+	case biscuit.Null:
+		return true
+	case biscuit.Date:
+		return time.Time(x).Unix() == time.Time(b.(biscuit.Date)).Unix()
+	case biscuit.Bytes:
+		return bytes.Equal(x, b.(biscuit.Bytes))
+	case biscuit.Set:
+		y := b.(biscuit.Set)
+		for _, e := range x {
+			if !slices.ContainsFunc(y, func(other biscuit.Term) bool { return termsEqual(e, other) }) {
+				return false
+			}
+		}
+		for _, e := range y {
+			if !slices.ContainsFunc(x, func(other biscuit.Term) bool { return termsEqual(e, other) }) {
+				return false
+			}
+		}
+		return true
+	case biscuit.Array:
+		y := b.(biscuit.Array)
+		if len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !termsEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case biscuit.Map:
+		nx := normalizeMap(x)
+		ny := normalizeMap(b.(biscuit.Map))
+		if len(nx) != len(ny) {
+			return false
+		}
+		for _, xe := range nx {
+			if !slices.ContainsFunc(ny, func(ye biscuit.MapEntry) bool {
+				return termsEqual(xe.Key, ye.Key) && termsEqual(xe.Value, ye.Value)
+			}) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeMap(m biscuit.Map) biscuit.Map {
+	out := make(biscuit.Map, 0, len(m))
+	for _, e := range m {
+		if idx := slices.IndexFunc(out, func(existing biscuit.MapEntry) bool {
+			return termsEqual(existing.Key, e.Key)
+		}); idx >= 0 {
+			out[idx].Value = e.Value
+		} else {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (r *Rule) ToBiscuit(parameters ParametersMap) (*biscuit.Rule, error) {
@@ -736,10 +1227,16 @@ func (r *Rule) ToBiscuit(parameters ParametersMap) (*biscuit.Rule, error) {
 		return nil, err
 	}
 
+	scopes, err := r.Scopes.ToBiscuit()
+	if err != nil {
+		return nil, err
+	}
+
 	return &biscuit.Rule{
 		Head:        *head,
 		Body:        body,
 		Expressions: expressions,
+		Scopes:      scopes,
 	}, nil
 }
 
@@ -750,11 +1247,11 @@ func (c *Check) ToBiscuit(parameters ParametersMap) (*biscuit.Check, error) {
 		if err != nil {
 			return nil, err
 		}
-
 		queries = append(queries, *r)
 	}
 
 	return &biscuit.Check{
+		Kind:    biscuit.CheckKind(c.Kind),
 		Queries: queries,
 	}, nil
 }
@@ -790,10 +1287,16 @@ func (r *CheckQuery) ToBiscuit(parameters ParametersMap) (*biscuit.Rule, error) 
 		IDs:  []biscuit.Term{},
 	}
 
+	scopes, err := r.Scopes.ToBiscuit()
+	if err != nil {
+		return nil, err
+	}
+
 	return &biscuit.Rule{
 		Head:        *head,
 		Body:        body,
 		Expressions: expressions,
+		Scopes:      scopes,
 	}, nil
 }
 
@@ -802,17 +1305,11 @@ func (p *Policy) ToBiscuit(parameters ParametersMap) (*biscuit.Policy, error) {
 	var kind biscuit.PolicyKind
 	switch {
 	case p.Allow != nil:
-		{
-			parsedQueries = p.Allow.Queries
-			kind = biscuit.PolicyKindAllow
-			break
-		}
+		parsedQueries = p.Allow.Queries
+		kind = biscuit.PolicyKindAllow
 	case p.Deny != nil:
-		{
-			parsedQueries = p.Deny.Queries
-			kind = biscuit.PolicyKindDeny
-			break
-		}
+		parsedQueries = p.Deny.Queries
+		kind = biscuit.PolicyKindDeny
 	}
 	queries := make([]biscuit.Rule, 0, len(parsedQueries))
 	for _, q := range parsedQueries {
@@ -820,7 +1317,6 @@ func (p *Policy) ToBiscuit(parameters ParametersMap) (*biscuit.Policy, error) {
 		if err != nil {
 			return nil, err
 		}
-
 		queries = append(queries, *r)
 	}
 

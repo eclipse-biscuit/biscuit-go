@@ -56,7 +56,7 @@ if err != nil {
 // Attenuate the biscuit by appending a new block to it
 blockBuilder := b.CreateBlock()
 block, err := parser.FromStringBlockWithParams(`
-		check if resource($file), operation($permission), [{read}].contains($permission);`,
+		check if resource($file), operation($permission), {{read}}.contains($permission);`,
 	map[string]biscuit.Term{"read": biscuit.String("read")})
 if err != nil {
 	panic(fmt.Errorf("failed to parse block: %v", err))
