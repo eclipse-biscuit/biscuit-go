@@ -6,7 +6,7 @@ This document describes the currently supported Biscuit Datalog grammar (v3.0 th
 
 Represents a Datalog value: parameter, variable, integer, string, date, bytes, boolean, null, set, array, or map.
 
-- parameter is delimited by curly brackets: `{param}`. Parameters are replaced by values before evaluation.
+- parameter is delimited by curly brackets and must start with a letter: `{param}`. Parameters are replaced by values before evaluation.
 - variable is prefixed with `$`, e.g. `$0` or `$variable1`
 - integer is a signed base-10 int64 (`-9223372036854775808` to `9223372036854775807`, with no whitespace after `-`)
 - string is a UTF-8 sequence in double quotes supporting `\"`, `\\`, and `\n` escapes, e.g. `"/path/to/file.txt"`

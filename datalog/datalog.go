@@ -252,10 +252,11 @@ type InvalidRuleError struct {
 }
 
 func (e InvalidRuleError) Error() string {
-	return fmt.Sprintf("datalog: variable %d in head is missing from body and/or constraints", e.MissingVariable)
+	return fmt.Sprintf("datalog: variable %d is missing from body predicates", e.MissingVariable)
 }
 
-// ValidateVariables verifies that every Variable in the rule head appears in
+// ValidateVariables verifies that every Variable in the rule head and
+// expressions (excluding parameters bound by enclosing closures) appears in
 // at least one body predicate.
 func (r Rule) ValidateVariables() error {
 	bound := make(map[Variable]struct{})
@@ -273,7 +274,37 @@ func (r Rule) ValidateVariables() error {
 			}
 		}
 	}
+	for _, expr := range r.Expressions {
+		if missing, ok := validateExprVariables(expr, bound); !ok {
+			return InvalidRuleError{Rule: r, MissingVariable: missing}
+		}
+	}
 	return nil
+}
+
+func validateExprVariables(expr Expression, bound map[Variable]struct{}) (Variable, bool) {
+	for _, op := range expr {
+		switch o := op.(type) {
+		case Value:
+			if v, ok := o.ID.(Variable); ok {
+				if _, exists := bound[v]; !exists {
+					return v, false
+				}
+			}
+		case Closure:
+			inner := bound
+			if len(o.Params) > 0 {
+				inner = maps.Clone(bound)
+				for _, p := range o.Params {
+					inner[p] = struct{}{}
+				}
+			}
+			if missing, ok := validateExprVariables(o.Ops, inner); !ok {
+				return missing, false
+			}
+		}
+	}
+	return 0, true
 }
 
 func (r Rule) Apply(facts *FactSet, newFacts *FactSet, syms *SymbolTable) error {
@@ -282,6 +313,9 @@ func (r Rule) Apply(facts *FactSet, newFacts *FactSet, syms *SymbolTable) error 
 
 // apply returns ErrWorldRunLimitTimeout once the budget's deadline passes. A nil budget disables the limit.
 func (r Rule) apply(facts *FactSet, newFacts *FactSet, syms *SymbolTable, budget *runBudget) error {
+	if err := r.ValidateVariables(); err != nil {
+		return err
+	}
 	origin := NewOrigin(0)
 	allFacts := make([]factWithOrigin, len(*facts))
 	for i, f := range *facts {
@@ -535,6 +569,30 @@ func (w *World) visibleFacts(trusted TrustedOrigin) []factWithOrigin {
 	return facts
 }
 
+type visibleFactsEntry struct {
+	trusted TrustedOrigin
+	facts   []factWithOrigin
+}
+
+type visibleFactsCache struct {
+	world   *World
+	entries []visibleFactsEntry
+}
+
+func (c *visibleFactsCache) get(trusted TrustedOrigin) []factWithOrigin {
+	for i := range c.entries {
+		if c.entries[i].trusted.Equal(trusted) {
+			return c.entries[i].facts
+		}
+	}
+	facts := c.world.visibleFacts(trusted)
+	c.entries = append(c.entries, visibleFactsEntry{
+		trusted: trusted,
+		facts:   facts,
+	})
+	return facts
+}
+
 // AddRule adds a rule executing in the authority block (0) with default trusted origins.
 func (w *World) AddRule(r Rule) {
 	w.AddRuleWithOrigin(0, DefaultTrustedOrigin(), r)
@@ -591,13 +649,13 @@ func (w *World) Run(syms *SymbolTable) error {
 			return ErrWorldRunLimitTimeout
 		}
 
+		visible := visibleFactsCache{world: w}
 		var newFacts []factWithOrigin
 		for _, sr := range w.rules {
 			if !w.now().Before(deadline) {
 				return ErrWorldRunLimitTimeout
 			}
-			visible := w.visibleFacts(sr.trusted)
-			ev := newEvaluator(sr.rule.Body, sr.rule.Expressions, visible, syms, w.externs, budget)
+			ev := newEvaluator(sr.rule.Body, sr.rule.Expressions, visible.get(sr.trusted), syms, w.externs, budget)
 			derived, err := ev.getNewFacts(sr.rule, sr.blockID)
 			if err != nil {
 				return err
@@ -685,6 +743,9 @@ func (w *World) QueryRuleWithOrigin(rule Rule, trusted TrustedOrigin, syms *Symb
 }
 
 func (w *World) evalQueryRule(rule Rule, facts []factWithOrigin, syms *SymbolTable) (*FactSet, error) {
+	if err := rule.ValidateVariables(); err != nil {
+		return nil, err
+	}
 	budget := w.queryBudget()
 	ev := newEvaluator(rule.Body, rule.Expressions, facts, syms, w.externs, budget)
 	derived, err := ev.getNewFacts(rule, AuthorizerBlockID)
@@ -704,6 +765,9 @@ func (w *World) evalQueryRule(rule Rule, facts []factWithOrigin, syms *SymbolTab
 // QueryMatch reports whether rule has at least one matching binding whose
 // expressions all evaluate to true, stopping at the first match.
 func (w *World) QueryMatch(rule Rule, trusted TrustedOrigin, syms *SymbolTable) (bool, error) {
+	if err := rule.ValidateVariables(); err != nil {
+		return false, err
+	}
 	budget := w.queryBudget()
 	if err := budget.tick(tupleCost); err != nil {
 		return false, err
@@ -732,11 +796,16 @@ func (w *World) VerifyCheck(
 	if len(check.Queries) == 0 {
 		return false, nil
 	}
-	budget := w.queryBudget()
 	for _, q := range check.Queries {
 		if err := ValidateScopes(q.Scopes); err != nil {
 			return false, err
 		}
+		if err := q.ValidateVariables(); err != nil {
+			return false, err
+		}
+	}
+	budget := w.queryBudget()
+	for _, q := range check.Queries {
 		if err := budget.tick(tupleCost); err != nil {
 			return false, err
 		}
