@@ -69,16 +69,21 @@ func NewSigner(signer crypto.Signer) (Signer, error) {
 	}
 	switch cs := signer.(type) {
 	case ed25519.PrivateKey:
-		if len(cs) != ed25519.PrivateKeySize {
-			return nil, ErrInvalidKeySize
+		priv, err := parseEd25519PrivateKey(cs)
+		if err != nil {
+			return nil, err
 		}
-		return NewED25519Signer(cs), nil
+		return NewED25519Signer(priv), nil
 
 	case *ed25519.PrivateKey:
-		if cs == nil || len(*cs) != ed25519.PrivateKeySize {
+		if cs == nil {
 			return nil, ErrInvalidKeySize
 		}
-		return NewED25519Signer(*cs), nil
+		priv, err := parseEd25519PrivateKey(*cs)
+		if err != nil {
+			return nil, err
+		}
+		return NewED25519Signer(priv), nil
 
 	case *ecdsa.PrivateKey:
 		priv, err := parseP256PrivateKey(cs)

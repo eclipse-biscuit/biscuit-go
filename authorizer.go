@@ -383,17 +383,29 @@ func (v *authorizer) Authorize() error {
 		}
 	}
 
-	policyMatched := false
-	policyResult := ErrPolicyDenied
-	for _, policy := range v.policies {
-		if policyMatched {
-			break
-		}
-		for _, query := range policy.Queries {
+	dlPolicies := make([][]datalog.Rule, len(v.policies))
+	for i, policy := range v.policies {
+		queries := make([]datalog.Rule, len(policy.Queries))
+		for j, query := range policy.Queries {
 			dlQuery := query.convertWithKeys(v.symbols, v.publicKeys)
 			if err := datalog.ValidateScopes(dlQuery.Scopes); err != nil {
 				return err
 			}
+			if err := dlQuery.ValidateVariables(); err != nil {
+				return wrapRunErr(err)
+			}
+			queries[j] = dlQuery
+		}
+		dlPolicies[i] = queries
+	}
+
+	policyMatched := false
+	policyResult := ErrPolicyDenied
+	for i, policy := range v.policies {
+		if policyMatched {
+			break
+		}
+		for _, dlQuery := range dlPolicies[i] {
 			trusted := datalog.NewTrustedOriginFromScopes(authBlockScopes, dlQuery.Scopes, datalog.AuthorizerBlockID, v.sigRegistry)
 			matched, err := v.world.QueryMatch(dlQuery, trusted, v.symbols)
 			if err != nil {

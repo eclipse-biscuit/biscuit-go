@@ -308,11 +308,14 @@ func TestRuleValidateVariables(t *testing.T) {
 	op := syms.Insert("operation")
 	unbound := Variable(syms.Insert("unbound"))
 	bound := Variable(syms.Insert("bound"))
+	p := Variable(syms.Insert("p"))
+	q := Variable(syms.Insert("q"))
 
 	tests := []struct {
-		name    string
-		rule    Rule
-		wantErr bool
+		name        string
+		rule        Rule
+		wantErr     bool
+		wantMissing Variable
 	}{
 		{
 			name: "bound head variable",
@@ -327,7 +330,117 @@ func TestRuleValidateVariables(t *testing.T) {
 				Head: Predicate{Name: op, Terms: []Term{unbound}},
 				Body: []Predicate{{Name: op, Terms: []Term{bound}}},
 			},
-			wantErr: true,
+			wantErr:     true,
+			wantMissing: unbound,
+		},
+		{
+			name: "bound expression variable",
+			rule: Rule{
+				Body: []Predicate{{Name: op, Terms: []Term{bound}}},
+				Expressions: []Expression{
+					{Value{ID: bound}, Value{ID: Integer(1)}, BinaryOp{Equal{}}},
+				},
+			},
+		},
+		{
+			name: "unbound expression variable",
+			rule: Rule{
+				Body: []Predicate{{Name: op, Terms: []Term{bound}}},
+				Expressions: []Expression{
+					{Value{ID: unbound}, Value{ID: Integer(1)}, BinaryOp{Equal{}}},
+				},
+			},
+			wantErr:     true,
+			wantMissing: unbound,
+		},
+		{
+			name: "bound closure parameter and outer body variable",
+			rule: Rule{
+				Body: []Predicate{{Name: op, Terms: []Term{bound}}},
+				Expressions: []Expression{
+					{
+						Value{ID: Array{Integer(1), Integer(2)}},
+						Closure{
+							Params: []Variable{p},
+							Ops:    Expression{Value{ID: p}, Value{ID: bound}, BinaryOp{HeterogeneousEqual{}}},
+						},
+						BinaryOp{All{}},
+					},
+				},
+			},
+		},
+		{
+			name: "nested closure parameters",
+			rule: Rule{
+				Expressions: []Expression{
+					{
+						Value{ID: Array{Integer(1)}},
+						Closure{
+							Params: []Variable{p},
+							Ops: Expression{
+								Value{ID: Array{Integer(1)}},
+								Closure{
+									Params: []Variable{q},
+									Ops:    Expression{Value{ID: p}, Value{ID: q}, BinaryOp{HeterogeneousEqual{}}},
+								},
+								BinaryOp{Any{}},
+							},
+						},
+						BinaryOp{All{}},
+					},
+				},
+			},
+		},
+		{
+			name: "unbound variable inside closure",
+			rule: Rule{
+				Expressions: []Expression{
+					{
+						Value{ID: Array{Integer(1)}},
+						Closure{
+							Params: []Variable{p},
+							Ops:    Expression{Value{ID: unbound}, Value{ID: Integer(1)}, BinaryOp{Equal{}}},
+						},
+						BinaryOp{All{}},
+					},
+				},
+			},
+			wantErr:     true,
+			wantMissing: unbound,
+		},
+		{
+			name: "unbound variable inside zero-param lazy or try_or closure",
+			rule: Rule{
+				Expressions: []Expression{
+					{
+						Value{ID: Bool(false)},
+						Closure{
+							Ops: Expression{Value{ID: unbound}, Value{ID: Integer(1)}, BinaryOp{Equal{}}},
+						},
+						BinaryOp{LazyAnd{}},
+					},
+				},
+			},
+			wantErr:     true,
+			wantMissing: unbound,
+		},
+		{
+			name: "closure parameter does not leak outside closure",
+			rule: Rule{
+				Expressions: []Expression{
+					{
+						Value{ID: Array{Integer(1)}},
+						Closure{
+							Params: []Variable{p},
+							Ops:    Expression{Value{ID: p}, Value{ID: Integer(0)}, BinaryOp{GreaterThan{}}},
+						},
+						BinaryOp{All{}},
+					},
+					{Value{ID: p}, Value{ID: Integer(1)}, BinaryOp{Equal{}}},
+				},
+			},
+			wantErr:     true,
+			wantMissing: p,
 		},
 	}
 
@@ -339,12 +452,116 @@ func TestRuleValidateVariables(t *testing.T) {
 				if !errors.As(err, &inv) {
 					t.Fatalf("ValidateVariables() err = %v, want InvalidRuleError", err)
 				}
+				if inv.MissingVariable != tc.wantMissing {
+					t.Fatalf("MissingVariable = %d, want %d", inv.MissingVariable, tc.wantMissing)
+				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("ValidateVariables() unexpected err = %v", err)
 			}
 		})
+	}
+}
+
+func TestWorldValidateVariablesInChecksAndQueries(t *testing.T) {
+	syms := &SymbolTable{}
+	missing := syms.Insert("missing")
+	present := syms.Insert("present")
+	x := Variable(syms.Insert("x"))
+	u := Variable(syms.Insert("u"))
+
+	w := NewWorld()
+	w.AddFact(Fact{Predicate: Predicate{Name: present, Terms: []Term{Integer(1)}}})
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("World.Run() err = %v", err)
+	}
+
+	unboundQuery := Rule{
+		Body:        []Predicate{{Name: missing, Terms: []Term{x}}},
+		Expressions: []Expression{{Value{ID: u}, Value{ID: Integer(1)}, BinaryOp{Equal{}}}},
+	}
+	matchingQuery := Rule{
+		Body: []Predicate{{Name: present, Terms: []Term{x}}},
+	}
+
+	checkTests := []struct {
+		name  string
+		check Check
+	}{
+		{name: "check if with zero matching facts", check: Check{Kind: CheckKindOne, Queries: []Rule{unboundQuery}}},
+		{name: "check all with zero matching facts", check: Check{Kind: CheckKindAll, Queries: []Rule{unboundQuery}}},
+		{name: "reject if with zero matching facts", check: Check{Kind: CheckKindReject, Queries: []Rule{unboundQuery}}},
+		{name: "second branch after matching first branch", check: Check{Kind: CheckKindOne, Queries: []Rule{matchingQuery, unboundQuery}}},
+	}
+	for _, tc := range checkTests {
+		t.Run(tc.name, func(t *testing.T) {
+			var inv InvalidRuleError
+			if _, err := w.VerifyCheck(tc.check, nil, AuthorizerBlockID, nil, syms); !errors.As(err, &inv) {
+				t.Fatalf("VerifyCheck() err = %v, want InvalidRuleError", err)
+			}
+		})
+	}
+
+	var inv InvalidRuleError
+	if _, err := w.QueryMatch(unboundQuery, DefaultTrustedOrigin(), syms); !errors.As(err, &inv) {
+		t.Fatalf("QueryMatch() err = %v, want InvalidRuleError", err)
+	}
+	if _, err := w.QueryRuleWithOrigin(unboundQuery, DefaultTrustedOrigin(), syms); !errors.As(err, &inv) {
+		t.Fatalf("QueryRuleWithOrigin() err = %v, want InvalidRuleError", err)
+	}
+}
+
+func TestVisibleFactsCache(t *testing.T) {
+	syms := &SymbolTable{}
+	seed := syms.Insert("seed")
+	step1 := syms.Insert("step1")
+	step2 := syms.Insert("step2")
+	third := syms.Insert("third")
+	x := Variable(syms.Insert("x"))
+
+	w := NewWorld()
+	w.AddFactWithOrigin(NewOrigin(0), Fact{Predicate: Predicate{Name: seed, Terms: []Term{Integer(1)}}})
+	w.AddFactWithOrigin(NewOrigin(1), Fact{Predicate: Predicate{Name: third, Terms: []Term{Integer(2)}}})
+
+	cache := visibleFactsCache{world: w}
+	authOrigin := DefaultTrustedOrigin()
+	block1Origin := DefaultTrustedOrigin().With(1)
+
+	gotAuth1 := cache.get(authOrigin)
+	gotAuth2 := cache.get(DefaultTrustedOrigin())
+	gotBlock1 := cache.get(block1Origin)
+
+	if len(cache.entries) != 2 {
+		t.Fatalf("cache entries = %d, want 2", len(cache.entries))
+	}
+	if len(gotAuth1) != 1 || len(gotAuth2) != 1 || &gotAuth1[0] != &gotAuth2[0] {
+		t.Fatalf("equal TrustedOrigin did not reuse cached slice: %p vs %p", gotAuth1, gotAuth2)
+	}
+	if len(gotBlock1) != 2 {
+		t.Fatalf("block1 visible facts = %d, want 2", len(gotBlock1))
+	}
+
+	// Verify World.Run refreshes the cache across iterations so multi-hop rules see new facts
+	// while still isolating distinct TrustedOrigins.
+	w.AddRuleWithOrigin(0, authOrigin, Rule{
+		Head: Predicate{Name: step1, Terms: []Term{x}},
+		Body: []Predicate{{Name: seed, Terms: []Term{x}}},
+	})
+	w.AddRuleWithOrigin(0, authOrigin, Rule{
+		Head: Predicate{Name: step2, Terms: []Term{x}},
+		Body: []Predicate{{Name: step1, Terms: []Term{x}}},
+	})
+	w.AddRuleWithOrigin(0, authOrigin, Rule{
+		Head: Predicate{Name: step2, Terms: []Term{x}},
+		Body: []Predicate{{Name: third, Terms: []Term{x}}},
+	})
+	if err := w.Run(syms); err != nil {
+		t.Fatalf("World.Run() err = %v", err)
+	}
+	gotStep2 := w.Query(Predicate{Name: step2, Terms: []Term{x}})
+	if len(*gotStep2) != 1 || !(*gotStep2)[0].Terms[0].Equal(Integer(1)) {
+		t.Fatalf("derived step2 facts = %v, want only [step2(1)]", *gotStep2)
 	}
 }
 

@@ -694,3 +694,75 @@ func TestAuthorizerWithExternFuncs(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthorizerValidateVariablesOnChecksPoliciesAndQuery(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBuilder(priv)
+	if err := b.AddAuthorityFact(Fact{Predicate: Predicate{Name: "present", IDs: []Term{Integer(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unboundQuery := Rule{
+		Body: []Predicate{{Name: "missing", IDs: []Term{Variable("x")}}},
+		Expressions: []Expression{
+			{Value{Variable("unbound")}, Value{Integer(1)}, BinaryEqual},
+		},
+	}
+
+	tests := []struct {
+		name  string
+		setup func(a Authorizer)
+	}{
+		{
+			name: "unbound variable in reject if with zero matches",
+			setup: func(a Authorizer) {
+				a.AddCheck(Check{Kind: CheckKindReject, Queries: []Rule{unboundQuery}})
+				a.AddPolicy(DefaultAllowPolicy)
+			},
+		},
+		{
+			name: "unbound variable in check if with zero matches",
+			setup: func(a Authorizer) {
+				a.AddCheck(Check{Kind: CheckKindOne, Queries: []Rule{unboundQuery}})
+				a.AddPolicy(DefaultAllowPolicy)
+			},
+		},
+		{
+			name: "unbound variable in policy after matching earlier policy",
+			setup: func(a Authorizer) {
+				a.AddPolicy(DefaultAllowPolicy)
+				a.AddPolicy(Policy{Kind: PolicyKindDeny, Queries: []Rule{unboundQuery}})
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := tok.Authorizer(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(a)
+			var inv datalog.InvalidRuleError
+			if err := a.Authorize(); !errors.As(err, &inv) {
+				t.Fatalf("Authorize() err = %v, want datalog.InvalidRuleError", err)
+			}
+		})
+	}
+
+	a, err := tok.Authorizer(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inv datalog.InvalidRuleError
+	if _, err := a.Query(unboundQuery); !errors.As(err, &inv) {
+		t.Fatalf("Query() err = %v, want datalog.InvalidRuleError", err)
+	}
+}

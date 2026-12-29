@@ -272,6 +272,8 @@ func TestNewSignerOpaqueAndPointerEd25519(t *testing.T) {
 		})
 	}
 
+	badEd := append(ed25519.PrivateKey(nil), edPriv...)
+	badEd[len(badEd)-1] ^= 0x01
 	var nilEd *ed25519.PrivateKey
 	invalid := []struct {
 		name    string
@@ -280,6 +282,8 @@ func TestNewSignerOpaqueAndPointerEd25519(t *testing.T) {
 	}{
 		{name: "nil signer", signer: nil, wantErr: biscuitcrypto.ErrUnsupportedAlgorithm},
 		{name: "nil ed25519 ptr", signer: nilEd, wantErr: biscuitcrypto.ErrInvalidKeySize},
+		{name: "inconsistent ed25519 value", signer: badEd, wantErr: biscuitcrypto.ErrInvalidKeySize},
+		{name: "inconsistent ed25519 ptr", signer: &badEd, wantErr: biscuitcrypto.ErrInvalidKeySize},
 		{name: "opaque p384", signer: wrappedSigner{p384Priv}, wantErr: biscuitcrypto.ErrUnsupportedAlgorithm},
 	}
 	for _, tc := range invalid {

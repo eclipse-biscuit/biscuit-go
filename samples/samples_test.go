@@ -135,16 +135,8 @@ func CheckSample(root_key ed25519.PublicKey, c TestCase, t *testing.T) {
 
 	if err == nil {
 		fmt.Printf("  Parsed file %s\n", c.Filename)
-		// Skip block-rebuild comparison for tampered tokens and third-party
-		// blocks (which require the external signer's private key to rebuild).
-		hasExternal := false
-		for _, blk := range c.Token {
-			if blk.ExternalKey != nil {
-				hasExternal = true
-				break
-			}
-		}
-		if c.Filename != "test006_reordered_blocks.bc" && !hasExternal {
+		// Skip block-rebuild comparison for tampered tokens.
+		if c.Filename != "test006_reordered_blocks.bc" {
 			CompareBlocks(*token, c.Token, t)
 		}
 
@@ -178,6 +170,20 @@ func CompareBlocks(token biscuit.Biscuit, blocks []Block, t *testing.T) {
 	for _, b := range blocks[1:] {
 		parsed, err := p.Block(b.Code, nil)
 		require.NoError(t, err)
+		if b.ExternalKey != nil {
+			req, err := rebuilt.ThirdPartyBlockRequest()
+			require.NoError(t, err)
+			tpBuilder := biscuit.NewThirdPartyBlockBuilder()
+			require.NoError(t, tpBuilder.AddBlock(parsed))
+			extPub, extPriv, err := ed25519.GenerateKey(rng)
+			require.NoError(t, err)
+			contents, err := req.SignRequest(extPriv, tpBuilder)
+			require.NoError(t, err)
+			r, err := rebuilt.AppendThirdPartyBlock(rng, extPub, contents)
+			require.NoError(t, err)
+			rebuilt = *r
+			continue
+		}
 		builder := rebuilt.CreateBlock()
 		require.NoError(t, builder.AddBlock(parsed))
 		r, err := rebuilt.Append(rng, builder.Build())

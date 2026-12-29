@@ -6,11 +6,24 @@ package crypto
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
 )
+
+func parseEd25519PrivateKey(priv ed25519.PrivateKey) (ed25519.PrivateKey, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return nil, ErrInvalidKeySize
+	}
+	derived := ed25519.NewKeyFromSeed(priv.Seed())
+	if subtle.ConstantTimeCompare(priv[ed25519.SeedSize:], derived[ed25519.SeedSize:]) != 1 {
+		return nil, fmt.Errorf("%w: public key does not match private key", ErrInvalidKeySize)
+	}
+	return derived, nil
+}
 
 type ED25519Signer struct {
 	private ed25519.PrivateKey
