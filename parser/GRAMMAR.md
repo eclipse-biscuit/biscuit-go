@@ -6,10 +6,10 @@ This document describes the currently supported Biscuit Datalog grammar (v3.0 th
 
 Represents a Datalog value: parameter, variable, integer, string, date, bytes, boolean, null, set, array, or map.
 
-- parameter is delimited by curly brackets and must start with a letter: `{param}`. Parameters are replaced by values before evaluation.
+- parameter is delimited by curly brackets with no inner whitespace: `{param}`, where `param` starts with an ASCII letter followed by ASCII letters, digits, `_`, or `:` (excluding `true`, `false`, `null`, and `hex:...`, which parse as singleton sets). Parameters are replaced by values before evaluation.
 - variable is prefixed with `$`, e.g. `$0` or `$variable1`
 - integer is a signed base-10 int64 (`-9223372036854775808` to `9223372036854775807`, with no whitespace after `-`)
-- string is a UTF-8 sequence in double quotes supporting `\"`, `\\`, and `\n` escapes, e.g. `"/path/to/file.txt"`
+- string is a UTF-8 sequence in double quotes accepting only `\"`, `\\`, and `\n` escapes, e.g. `"/path/to/file.txt"`
 - date is an RFC3339 timestamp at or after `1970-01-01T00:00:00Z`, e.g. `2006-01-02T15:04:05Z`
 - bytes is a hexadecimal byte string prefixed with `hex:`, e.g. `hex:3df97fb5`
 - boolean is `true` or `false`
@@ -111,7 +111,7 @@ Blocks, rules, check queries, and policy queries can include a `trusting` clause
 
 ## Rule
 
-A rule has the format `head <- body1, body2, ... [trusting ...]`. Variables present in the head must be bound by predicates in the body.
+A rule has the format `head <- body1, body2, ... [trusting ...]`. Variables present in the head and in expressions (outside parameters bound by an enclosing closure) must be bound by predicates in the body; the same variable-binding rule applies to check, policy, and standalone queries.
 
 e.g. `right($file, "read") <- resource($file), owner($user, $file), $user == "username", $file.starts_with("/home/username")`
 
@@ -121,4 +121,4 @@ A check starts with `check if`, `check all`, or `reject if`, followed by one or 
 
 ## Policy
 
-A policy starts with `allow if` or `deny if`, followed by one or more queries separated by `or`.
+A policy starts with `allow if` or `deny if`, followed by one or more queries separated by `or` (each query may carry its own `trusting` clause).
