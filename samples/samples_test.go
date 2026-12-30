@@ -4,13 +4,17 @@
 package biscuittest
 
 import (
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -175,9 +179,22 @@ func CompareBlocks(token biscuit.Biscuit, blocks []Block, t *testing.T) {
 			require.NoError(t, err)
 			tpBuilder := biscuit.NewThirdPartyBlockBuilder()
 			require.NoError(t, tpBuilder.AddBlock(parsed))
-			extPub, extPriv, err := ed25519.GenerateKey(rng)
-			require.NoError(t, err)
-			contents, err := req.SignRequest(extPriv, tpBuilder)
+			var (
+				extSigner crypto.Signer
+				extPub    crypto.PublicKey
+			)
+			if extKey, ok := b.ExternalKey.(string); ok && strings.HasPrefix(extKey, "secp256r1/") {
+				p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rng)
+				require.NoError(t, err)
+				extSigner = p256Key
+				extPub = &p256Key.PublicKey
+			} else {
+				edPub, edPriv, err := ed25519.GenerateKey(rng)
+				require.NoError(t, err)
+				extSigner = edPriv
+				extPub = edPub
+			}
+			contents, err := req.SignRequest(extSigner, tpBuilder)
 			require.NoError(t, err)
 			r, err := rebuilt.AppendThirdPartyBlock(rng, extPub, contents)
 			require.NoError(t, err)
