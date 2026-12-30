@@ -29,10 +29,6 @@ type ED25519Signer struct {
 	private ed25519.PrivateKey
 }
 
-func NewED25519Signer(private ed25519.PrivateKey) *ED25519Signer {
-	return &ED25519Signer{private: slices.Clone(private)}
-}
-
 func (e ED25519Signer) Algorithm() pb.PublicKey_Algorithm {
 	return pb.PublicKey_Ed25519
 }
