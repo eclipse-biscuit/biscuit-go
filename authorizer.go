@@ -385,6 +385,11 @@ func (v *authorizer) Authorize() error {
 
 	dlPolicies := make([][]datalog.Rule, len(v.policies))
 	for i, policy := range v.policies {
+		switch policy.Kind {
+		case PolicyKindAllow, PolicyKindDeny:
+		default:
+			return fmt.Errorf("biscuit: unsupported policy kind %d", policy.Kind)
+		}
 		queries := make([]datalog.Rule, len(policy.Queries))
 		for j, query := range policy.Queries {
 			dlQuery := query.convertWithKeys(v.symbols, v.publicKeys)

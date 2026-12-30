@@ -766,3 +766,77 @@ func TestAuthorizerValidateVariablesOnChecksPoliciesAndQuery(t *testing.T) {
 		t.Fatalf("Query() err = %v, want datalog.InvalidRuleError", err)
 	}
 }
+
+func TestAuthorizerRejectsUnknownPolicyKind(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewBuilder(priv).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unknownPolicy := Policy{
+		Kind:    PolicyKind(99),
+		Queries: []Rule{{Expressions: []Expression{{Value{Bool(true)}}}}},
+	}
+
+	tests := []struct {
+		name      string
+		policies  []Policy
+		wantErr   bool
+		wantErrIs error
+	}{
+		{
+			name:     "allow policy succeeds",
+			policies: []Policy{DefaultAllowPolicy},
+		},
+		{
+			name:      "deny policy returns ErrPolicyDenied",
+			policies:  []Policy{DefaultDenyPolicy},
+			wantErr:   true,
+			wantErrIs: ErrPolicyDenied,
+		},
+		{
+			name:     "unknown policy kind alone fails",
+			policies: []Policy{unknownPolicy},
+			wantErr:  true,
+		},
+		{
+			name:     "unknown policy kind before allow does not fall through",
+			policies: []Policy{unknownPolicy, DefaultAllowPolicy},
+			wantErr:  true,
+		},
+		{
+			name:     "unknown policy kind after allow is still rejected",
+			policies: []Policy{DefaultAllowPolicy, unknownPolicy},
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := tok.Authorizer(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range tc.policies {
+				a.AddPolicy(p)
+			}
+			err = a.Authorize()
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("Authorize() err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("Authorize() = nil, want error")
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("Authorize() err = %v, want errors.Is %v", err, tc.wantErrIs)
+			}
+		})
+	}
+}
