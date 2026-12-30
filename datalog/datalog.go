@@ -292,14 +292,18 @@ func validateExprVariables(expr Expression, bound map[Variable]struct{}) (Variab
 				}
 			}
 		case Closure:
-			inner := bound
-			if len(o.Params) > 0 {
-				inner = maps.Clone(bound)
-				for _, p := range o.Params {
-					inner[p] = struct{}{}
+			var added []Variable
+			for _, p := range o.Params {
+				if _, exists := bound[p]; !exists {
+					bound[p] = struct{}{}
+					added = append(added, p)
 				}
 			}
-			if missing, ok := validateExprVariables(o.Ops, inner); !ok {
+			missing, ok := validateExprVariables(o.Ops, bound)
+			for _, p := range added {
+				delete(bound, p)
+			}
+			if !ok {
 				return missing, false
 			}
 		}
@@ -727,6 +731,9 @@ func (w *World) QueryRule(rule Rule, syms *SymbolTable) *FactSet {
 // QueryRuleWithError evaluates rule against all facts in the world under the
 // remaining time limit of the last Run.
 func (w *World) QueryRuleWithError(rule Rule, syms *SymbolTable) (*FactSet, error) {
+	if err := rule.ValidateVariables(); err != nil {
+		return nil, err
+	}
 	all := make([]factWithOrigin, 0, w.factCount())
 	for _, g := range w.originFacts {
 		for _, f := range g.Facts {
@@ -739,13 +746,13 @@ func (w *World) QueryRuleWithError(rule Rule, syms *SymbolTable) (*FactSet, erro
 // QueryRuleWithOrigin evaluates rule against facts visible to trusted under
 // the remaining time limit of the last Run.
 func (w *World) QueryRuleWithOrigin(rule Rule, trusted TrustedOrigin, syms *SymbolTable) (*FactSet, error) {
+	if err := rule.ValidateVariables(); err != nil {
+		return nil, err
+	}
 	return w.evalQueryRule(rule, w.visibleFacts(trusted), syms)
 }
 
 func (w *World) evalQueryRule(rule Rule, facts []factWithOrigin, syms *SymbolTable) (*FactSet, error) {
-	if err := rule.ValidateVariables(); err != nil {
-		return nil, err
-	}
 	budget := w.queryBudget()
 	ev := newEvaluator(rule.Body, rule.Expressions, facts, syms, w.externs, budget)
 	derived, err := ev.getNewFacts(rule, AuthorizerBlockID)
