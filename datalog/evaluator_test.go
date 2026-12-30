@@ -442,6 +442,41 @@ func TestRuleValidateVariables(t *testing.T) {
 			wantErr:     true,
 			wantMissing: p,
 		},
+		{
+			name: "duplicate closure parameters are undone cleanly",
+			rule: Rule{
+				Expressions: []Expression{
+					{
+						Value{ID: Array{Integer(1)}},
+						Closure{
+							Params: []Variable{p, p},
+							Ops:    Expression{Value{ID: p}, Value{ID: Integer(0)}, BinaryOp{GreaterThan{}}},
+						},
+						BinaryOp{All{}},
+					},
+					{Value{ID: p}, Value{ID: Integer(1)}, BinaryOp{Equal{}}},
+				},
+			},
+			wantErr:     true,
+			wantMissing: p,
+		},
+		{
+			name: "shadowed outer variable stays bound after inner closure exits",
+			rule: Rule{
+				Body: []Predicate{{Name: op, Terms: []Term{bound}}},
+				Expressions: []Expression{
+					{
+						Value{ID: Array{Integer(1)}},
+						Closure{
+							Params: []Variable{bound},
+							Ops:    Expression{Value{ID: bound}, Value{ID: Integer(0)}, BinaryOp{GreaterThan{}}},
+						},
+						BinaryOp{All{}},
+					},
+					{Value{ID: bound}, Value{ID: Integer(1)}, BinaryOp{Equal{}}},
+				},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -509,6 +544,22 @@ func TestWorldValidateVariablesInChecksAndQueries(t *testing.T) {
 	}
 	if _, err := w.QueryRuleWithOrigin(unboundQuery, DefaultTrustedOrigin(), syms); !errors.As(err, &inv) {
 		t.Fatalf("QueryRuleWithOrigin() err = %v, want InvalidRuleError", err)
+	}
+
+	validRule := Rule{
+		Head:        Predicate{Name: missing, Terms: []Term{x}},
+		Body:        []Predicate{{Name: present, Terms: []Term{x}}},
+		Expressions: []Expression{{Value{ID: x}, Value{ID: Integer(1)}, BinaryOp{Equal{}}}},
+	}
+	out := &FactSet{}
+	if err := validRule.Apply(&FactSet{{Predicate: Predicate{Name: present, Terms: []Term{Integer(1)}}}}, out, syms); err != nil {
+		t.Fatalf("Rule.Apply(valid) err = %v", err)
+	}
+	if len(*out) != 1 || (*out)[0].Name != missing {
+		t.Fatalf("Rule.Apply(valid) facts = %v, want [missing(1)]", *out)
+	}
+	if err := unboundQuery.Apply(&FactSet{}, &FactSet{}, syms); !errors.As(err, &inv) {
+		t.Fatalf("Rule.Apply(unbound expr) err = %v, want InvalidRuleError", err)
 	}
 }
 
