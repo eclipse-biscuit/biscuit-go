@@ -73,7 +73,7 @@ func NewSigner(signer crypto.Signer) (Signer, error) {
 		if err != nil {
 			return nil, err
 		}
-		return NewED25519Signer(priv), nil
+		return &ED25519Signer{private: priv}, nil
 
 	case *ed25519.PrivateKey:
 		if cs == nil {
@@ -83,7 +83,7 @@ func NewSigner(signer crypto.Signer) (Signer, error) {
 		if err != nil {
 			return nil, err
 		}
-		return NewED25519Signer(priv), nil
+		return &ED25519Signer{private: priv}, nil
 
 	case *ecdsa.PrivateKey:
 		priv, err := parseP256PrivateKey(cs)

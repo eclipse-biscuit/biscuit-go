@@ -293,4 +293,23 @@ func TestNewSignerOpaqueAndPointerEd25519(t *testing.T) {
 			}
 		})
 	}
+
+	// Mutating the caller's Ed25519 key slice after NewSigner must not affect signing.
+	callerKey := append(ed25519.PrivateKey(nil), edPriv...)
+	s, err := biscuitcrypto.NewSigner(callerKey)
+	if err != nil {
+		t.Fatalf("NewSigner(callerKey) err = %v", err)
+	}
+	clear(callerKey)
+	sig, err := s.Sign(payload)
+	if err != nil {
+		t.Fatalf("Sign() after caller key mutation err = %v", err)
+	}
+	v, err := biscuitcrypto.NewSigVerifier(edPub)
+	if err != nil {
+		t.Fatalf("NewSigVerifier() err = %v", err)
+	}
+	if err := v.Verify(payload, sig); err != nil {
+		t.Fatalf("Verify() after caller key mutation err = %v", err)
+	}
 }
